@@ -1,5 +1,8 @@
 //! Asynchronous DNS lookup abstraction and Hickory resolver implementation.
 
+pub mod dkim;
+pub mod dmarc;
+pub mod mx;
 pub mod spf;
 
 use std::net::{IpAddr, SocketAddr};

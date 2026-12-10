@@ -392,4 +392,56 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
+
+    #[tokio::test]
+    async fn static_serves_css_and_js_with_mime_and_nosniff() {
+        let app = test_app();
+
+        let css = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/css/style.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(css.status(), StatusCode::OK);
+        assert!(
+            css.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("text/css")
+        );
+        assert_eq!(
+            css.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+
+        let js = app
+            .oneshot(
+                Request::builder()
+                    .uri("/js/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(js.status(), StatusCode::OK);
+        assert!(
+            js.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("javascript")
+        );
+        assert_eq!(
+            js.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+    }
 }

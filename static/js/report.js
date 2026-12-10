@@ -1,5 +1,7 @@
 // Safe DOM report renderer (cards, lookup meter, Minimal Fix Patch, Markdown export).
 
+import { createRfcLink, getRfcRef } from "./rfcs.js";
+
 function el(tag, attrs = {}, children = []) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -252,12 +254,17 @@ function renderOriginAndFindingsCard(report, container) {
 
   const ul = el("ul", { className: "issue-list" });
   for (const issue of allIssues) {
+    const rfcLink = createRfcLink(issue.code);
+    const headChildren = [
+      badge(issue.severity.toUpperCase(), severityKind(issue.severity)),
+      el("code", {}, issue.code),
+    ];
+    if (rfcLink) {
+      headChildren.push(rfcLink);
+    }
     ul.appendChild(
       el("li", { className: "issue-item" }, [
-        el("div", { className: "issue-item-head" }, [
-          badge(issue.severity.toUpperCase(), severityKind(issue.severity)),
-          el("code", {}, issue.code),
-        ]),
+        el("div", { className: "issue-item-head" }, headChildren),
         el("div", {}, issue.message),
       ])
     );
@@ -356,6 +363,22 @@ export function buildMarkdownSummary(report) {
   }
   if (report.http.originLeakWarning) {
     lines.push(`- **Origin Risk:** ${report.http.originLeakWarning}`);
+  }
+
+  const allIssues = [
+    ...(report.dns.spf.issues || []),
+    ...(report.dns.dmarc.issues || []),
+    ...(report.dns.caa?.issues || []),
+    ...(report.dns.mtaSts?.issues || []),
+    ...(report.http.issues || []),
+  ];
+  if (allIssues.length > 0) {
+    lines.push("", "## Findings", "");
+    for (const issue of allIssues) {
+      const ref = getRfcRef(issue.code);
+      const rfcSuffix = ref ? ` ([${ref.label}](${ref.url}))` : "";
+      lines.push(`- **[${issue.severity.toUpperCase()}] \`${issue.code}\`${rfcSuffix}:** ${issue.message}`);
+    }
   }
 
   if (report.fixes && report.fixes.length > 0) {

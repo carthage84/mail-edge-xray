@@ -1,5 +1,7 @@
 // Zero-dependency inline SVG horizontal SPF lookup tree renderer.
 
+import { createRfcLink } from "./rfcs.js";
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 const NODE_W = 232;
 const NODE_H = 64;
@@ -167,12 +169,17 @@ function renderInspector(vNode, inspectorContainer) {
           : issue.severity === "warn"
           ? "badge--warn"
           : "badge--info";
+      const rfcLink = createRfcLink(issue.code);
+      const headChildren = [
+        domEl("span", { className: `badge ${sevClass}` }, issue.severity.toUpperCase()),
+        domEl("code", {}, issue.code),
+      ];
+      if (rfcLink) {
+        headChildren.push(rfcLink);
+      }
       ul.appendChild(
         domEl("li", { className: "issue-item" }, [
-          domEl("div", { className: "issue-item-head" }, [
-            domEl("span", { className: `badge ${sevClass}` }, issue.severity.toUpperCase()),
-            domEl("code", {}, issue.code),
-          ]),
+          domEl("div", { className: "issue-item-head" }, headChildren),
           domEl("div", {}, issue.message),
         ])
       );

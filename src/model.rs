@@ -174,6 +174,7 @@ pub struct TlsInfo {
     pub issuer: Option<String>,
     pub san_matches: bool,
     pub protocol: Option<String>,
+    pub tls_version: Option<String>,
 }
 
 /// Server banner headers that may leak software versions.
@@ -209,6 +210,8 @@ pub struct HeaderCheck {
 pub struct CacheInfo {
     pub cache_control: Option<String>,
     pub cf_cache_status: Option<String>,
+    pub detected_cdn: Option<String>,
+    pub x_cache: Option<String>,
     pub sets_cookie_on_home: bool,
 }
 
@@ -297,6 +300,7 @@ mod tests {
                     issuer: Some("Let's Encrypt".to_owned()),
                     san_matches: true,
                     protocol: Some("h2".to_owned()),
+                    tls_version: Some("TLSv1.3".to_owned()),
                 }),
                 server_headers: ServerHeaders {
                     server: Some("nginx".to_owned()),
@@ -327,6 +331,8 @@ mod tests {
                 cache: CacheInfo {
                     cache_control: None,
                     cf_cache_status: None,
+                    detected_cdn: Some("Cloudflare".to_owned()),
+                    x_cache: None,
                     sets_cookie_on_home: false,
                 },
                 origin_leak_warning: None,
@@ -368,7 +374,10 @@ mod tests {
                 .get("permissionsPolicy")
                 .is_some()
         );
+        assert!(json["http"]["tls"].get("tlsVersion").is_some());
         assert!(json["http"]["cache"].get("cfCacheStatus").is_some());
+        assert!(json["http"]["cache"].get("detectedCdn").is_some());
+        assert!(json["http"]["cache"].get("xCache").is_some());
         assert!(json["http"]["cache"].get("setsCookieOnHome").is_some());
         assert!(json["http"].get("originLeakWarning").is_some());
         assert_eq!(json["fixes"][0]["severity"], "warn");

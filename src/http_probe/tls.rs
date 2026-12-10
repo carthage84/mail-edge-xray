@@ -30,9 +30,7 @@ pub async fn probe_tls(
     let root_store = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    // Intentionally use ring to avoid aws-lc-sys native build dependencies.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("failed to configure TLS versions: {e}"))?
@@ -53,6 +51,13 @@ pub async fn probe_tls(
     let protocol = conn
         .alpn_protocol()
         .map(|p| String::from_utf8_lossy(p).into_owned());
+    let tls_version = conn.protocol_version().map(|v| match v {
+        rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3".to_owned(),
+        rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2".to_owned(),
+        rustls::ProtocolVersion::TLSv1_1 => "TLSv1.1".to_owned(),
+        rustls::ProtocolVersion::TLSv1_0 => "TLSv1.0".to_owned(),
+        other => format!("{other:?}"),
+    });
 
     let Some(certs) = conn.peer_certificates() else {
         return Err("peer presented no TLS certificates".to_owned());
@@ -77,6 +82,7 @@ pub async fn probe_tls(
         issuer,
         san_matches,
         protocol,
+        tls_version,
     })
 }
 

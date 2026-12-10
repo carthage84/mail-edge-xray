@@ -177,15 +177,21 @@ pub fn audit_http(snapshot: &RawHttpSnapshot) -> HttpReport {
     let cache_control = first_header(&snapshot.final_headers, "cache-control").map(str::to_owned);
     let cf_cache_status =
         first_header(&snapshot.final_headers, "cf-cache-status").map(str::to_owned);
+    let detected_cdn = detect_cdn(&snapshot.final_headers);
+    let x_cache = [
+        "x-cache",
+        "x-vercel-cache",
+        "x-nextjs-cache",
+        "x-proxy-cache",
+    ]
+    .into_iter()
+    .find_map(|name| first_header(&snapshot.final_headers, name).map(str::to_owned));
     let sets_cookie_on_home = snapshot
         .final_headers
         .iter()
         .any(|(name, _)| name == "set-cookie");
 
-    let is_cloudflare = server_val
-        .as_deref()
-        .is_some_and(|s| s.to_ascii_lowercase().contains("cloudflare"))
-        || first_header(&snapshot.final_headers, "cf-ray").is_some();
+    let is_cloudflare = detected_cdn.as_deref() == Some("Cloudflare");
 
     if is_cloudflare
         && cf_cache_status
@@ -210,6 +216,17 @@ pub fn audit_http(snapshot: &RawHttpSnapshot) -> HttpReport {
         });
     }
 
+    let is_https_response = tls.is_some()
+        || snapshot
+            .redirect_chain
+            .last()
+            .is_some_and(|h| h.url.starts_with("https://"));
+    if is_https_response && sets_cookie_on_home {
+        audit_cookies(&snapshot.final_headers, &mut issues);
+    }
+
+    audit_www_apex_consistency(snapshot, &mut issues);
+
     let origin_leak_warning = if is_cloudflare {
         detect_origin_leak(
             &snapshot.spf_signals,
@@ -232,6 +249,8 @@ pub fn audit_http(snapshot: &RawHttpSnapshot) -> HttpReport {
         cache: CacheInfo {
             cache_control,
             cf_cache_status,
+            detected_cdn,
+            x_cache,
             sets_cookie_on_home,
         },
         origin_leak_warning,
@@ -310,6 +329,155 @@ fn audit_tls(tls: &TlsInfo, issues: &mut Vec<Issue>) {
                 message: format!("TLS certificate expires in {days} days."),
             });
         }
+    }
+
+    if let Some(ver) = tls.tls_version.as_deref() {
+        if ver == "TLSv1.0" || ver == "TLSv1.1" {
+            issues.push(Issue {
+                code: "TLS_LEGACY_VERSION".to_owned(),
+                severity: Severity::Warn,
+                message: format!(
+                    "Server negotiated deprecated {ver}; disable TLS 1.0/1.1 and enable TLS 1.2/1.3."
+                ),
+            });
+        } else if ver == "TLSv1.2" {
+            issues.push(Issue {
+                code: "TLS_NOT_1_3".to_owned(),
+                severity: Severity::Info,
+                message: "Server negotiated TLSv1.2; enabling TLSv1.3 is recommended for faster handshakes and modern ciphers.".to_owned(),
+            });
+        }
+    }
+}
+
+/// Identifies common CDN / edge proxy providers from response headers.
+pub fn detect_cdn(headers: &[(String, String)]) -> Option<String> {
+    let server = first_header(headers, "server")
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let via = first_header(headers, "via")
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    if first_header(headers, "cf-ray").is_some() || server.contains("cloudflare") {
+        return Some("Cloudflare".to_owned());
+    }
+    if first_header(headers, "x-vercel-id").is_some() || server.contains("vercel") {
+        return Some("Vercel".to_owned());
+    }
+    if first_header(headers, "x-amz-cf-id").is_some()
+        || first_header(headers, "x-amz-cf-pop").is_some()
+        || via.contains("cloudfront")
+    {
+        return Some("Amazon CloudFront".to_owned());
+    }
+    if first_header(headers, "x-fastly-request-id").is_some()
+        || (first_header(headers, "x-served-by")
+            .is_some_and(|v| v.to_ascii_lowercase().starts_with("cache-"))
+            && via.contains("varnish"))
+    {
+        return Some("Fastly".to_owned());
+    }
+    if first_header(headers, "x-nf-request-id").is_some() || server.contains("netlify") {
+        return Some("Netlify".to_owned());
+    }
+    if server.contains("bunnycdn") || first_header(headers, "cdn-pullzone").is_some() {
+        return Some("BunnyCDN".to_owned());
+    }
+    if first_header(headers, "x-akamai-transformed").is_some()
+        || first_header(headers, "akamai-grn").is_some()
+    {
+        return Some("Akamai".to_owned());
+    }
+    if first_header(headers, "x-azure-ref").is_some() {
+        return Some("Azure Front Door".to_owned());
+    }
+    if first_header(headers, "x-cache").is_some() || via.contains("varnish") {
+        return Some("Varnish".to_owned());
+    }
+
+    None
+}
+
+fn audit_cookies(headers: &[(String, String)], issues: &mut Vec<Issue>) {
+    let mut missing_secure = Vec::new();
+    let mut missing_httponly = Vec::new();
+    let mut missing_samesite = Vec::new();
+
+    for (name, val) in headers {
+        if name != "set-cookie" {
+            continue;
+        }
+        let mut parts = val.split(';');
+        let cookie_pair = parts.next().unwrap_or("").trim();
+        let cookie_name = cookie_pair
+            .split_once('=')
+            .map(|(k, _)| k.trim())
+            .filter(|k| !k.is_empty())
+            .unwrap_or("cookie")
+            .to_owned();
+
+        let attrs: Vec<String> = parts.map(|p| p.trim().to_ascii_lowercase()).collect();
+        if !attrs.iter().any(|a| a == "secure") {
+            missing_secure.push(cookie_name.clone());
+        }
+        if !attrs.iter().any(|a| a == "httponly") {
+            missing_httponly.push(cookie_name.clone());
+        }
+        if !attrs.iter().any(|a| a.starts_with("samesite=")) {
+            missing_samesite.push(cookie_name);
+        }
+    }
+
+    if !missing_secure.is_empty() {
+        issues.push(Issue {
+            code: "COOKIE_MISSING_SECURE".to_owned(),
+            severity: Severity::Warn,
+            message: format!(
+                "Set-Cookie over HTTPS is missing the Secure attribute ({}).",
+                missing_secure.join(", ")
+            ),
+        });
+    }
+    if !missing_httponly.is_empty() {
+        issues.push(Issue {
+            code: "COOKIE_MISSING_HTTPONLY".to_owned(),
+            severity: Severity::Info,
+            message: format!(
+                "Set-Cookie is missing HttpOnly ({}); verify whether JS access is intentional.",
+                missing_httponly.join(", ")
+            ),
+        });
+    }
+    if !missing_samesite.is_empty() {
+        issues.push(Issue {
+            code: "COOKIE_MISSING_SAMESITE".to_owned(),
+            severity: Severity::Info,
+            message: format!(
+                "Set-Cookie is missing an explicit SameSite attribute ({}).",
+                missing_samesite.join(", ")
+            ),
+        });
+    }
+}
+
+fn audit_www_apex_consistency(snapshot: &RawHttpSnapshot, issues: &mut Vec<Issue>) {
+    if snapshot.domain.starts_with("www.") || snapshot.www_status != Some(200) {
+        return;
+    }
+
+    let expected_apex_https = format!("https://{}/", snapshot.domain);
+    let apex_served_200 = snapshot
+        .redirect_chain
+        .last()
+        .is_some_and(|hop| hop.status == 200 && hop.url.eq_ignore_ascii_case(&expected_apex_https));
+
+    if apex_served_200 {
+        issues.push(Issue {
+            code: "DUPLICATE_WWW_APEX".to_owned(),
+            severity: Severity::Warn,
+            message: "Both apex and www returned HTTP 200 without a canonical 301/308 redirect — risk of duplicate content and split edge cache.".to_owned(),
+        });
     }
 }
 
@@ -517,13 +685,14 @@ mod tests {
                     location: None,
                 },
             ],
-            www_status: Some(200),
+            www_status: Some(301),
             tls: Some(TlsInfo {
                 valid: true,
                 days_remaining: Some(80),
                 issuer: Some("Let's Encrypt".to_owned()),
                 san_matches: true,
                 protocol: Some("h2".to_owned()),
+                tls_version: Some("TLSv1.3".to_owned()),
             }),
             final_headers: base_headers(),
             ..Default::default()
@@ -575,6 +744,7 @@ mod tests {
                 issuer: Some("ZeroSSL".to_owned()),
                 san_matches: true,
                 protocol: Some("h2".to_owned()),
+                tls_version: Some("TLSv1.3".to_owned()),
             }),
             final_headers: headers,
             ..Default::default()
@@ -661,6 +831,121 @@ mod tests {
                 .issues
                 .iter()
                 .any(|i| i.code == "ORIGIN_IP_LEAK_RISK")
+        );
+    }
+
+    #[test]
+    fn detects_universal_cdn_providers() {
+        assert_eq!(
+            detect_cdn(&[("cf-ray".into(), "123".into())]).as_deref(),
+            Some("Cloudflare")
+        );
+        assert_eq!(
+            detect_cdn(&[("x-vercel-id".into(), "fra1::abc".into())]).as_deref(),
+            Some("Vercel")
+        );
+        assert_eq!(
+            detect_cdn(&[("x-amz-cf-id".into(), "xyz".into())]).as_deref(),
+            Some("Amazon CloudFront")
+        );
+        assert_eq!(
+            detect_cdn(&[("x-fastly-request-id".into(), "123".into())]).as_deref(),
+            Some("Fastly")
+        );
+        assert_eq!(
+            detect_cdn(&[("x-nf-request-id".into(), "123".into())]).as_deref(),
+            Some("Netlify")
+        );
+        assert_eq!(
+            detect_cdn(&[("server".into(), "BunnyCDN-DE1".into())]).as_deref(),
+            Some("BunnyCDN")
+        );
+        assert_eq!(
+            detect_cdn(&[("akamai-grn".into(), "0.abc".into())]).as_deref(),
+            Some("Akamai")
+        );
+        assert_eq!(
+            detect_cdn(&[("x-cache".into(), "HIT".into())]).as_deref(),
+            Some("Varnish")
+        );
+    }
+
+    #[test]
+    fn audits_cookie_security_flags_on_https() {
+        let secure_snapshot = RawHttpSnapshot {
+            domain: "example.com".to_owned(),
+            redirect_chain: vec![RedirectHop {
+                url: "https://example.com/".to_owned(),
+                status: 200,
+                location: None,
+            }],
+            final_headers: vec![(
+                "set-cookie".to_owned(),
+                "sid=1; Path=/; Secure; HttpOnly; SameSite=Lax".to_owned(),
+            )],
+            ..Default::default()
+        };
+        let secure_report = audit_http(&secure_snapshot);
+        assert!(
+            !secure_report
+                .issues
+                .iter()
+                .any(|i| i.code.starts_with("COOKIE_MISSING_"))
+        );
+
+        let insecure_snapshot = RawHttpSnapshot {
+            domain: "example.com".to_owned(),
+            redirect_chain: vec![RedirectHop {
+                url: "https://example.com/".to_owned(),
+                status: 200,
+                location: None,
+            }],
+            final_headers: vec![("set-cookie".to_owned(), "PHPSESSID=abc; Path=/".to_owned())],
+            ..Default::default()
+        };
+        let insecure_report = audit_http(&insecure_snapshot);
+        let codes: Vec<&str> = insecure_report
+            .issues
+            .iter()
+            .map(|i| i.code.as_str())
+            .collect();
+        assert!(codes.contains(&"COOKIE_MISSING_SECURE"));
+        assert!(codes.contains(&"COOKIE_MISSING_HTTPONLY"));
+        assert!(codes.contains(&"COOKIE_MISSING_SAMESITE"));
+    }
+
+    #[test]
+    fn detects_duplicate_www_apex_and_tls_versions() {
+        let dup_snapshot = RawHttpSnapshot {
+            domain: "example.com".to_owned(),
+            redirect_chain: vec![RedirectHop {
+                url: "https://example.com/".to_owned(),
+                status: 200,
+                location: None,
+            }],
+            www_status: Some(200),
+            tls: Some(TlsInfo {
+                valid: true,
+                days_remaining: Some(60),
+                issuer: Some("Let's Encrypt".to_owned()),
+                san_matches: true,
+                protocol: Some("h2".to_owned()),
+                tls_version: Some("TLSv1.2".to_owned()),
+            }),
+            ..Default::default()
+        };
+        let report = audit_http(&dup_snapshot);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == "DUPLICATE_WWW_APEX" && i.severity == Severity::Warn)
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == "TLS_NOT_1_3" && i.severity == Severity::Info)
         );
     }
 }

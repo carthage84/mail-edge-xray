@@ -109,10 +109,16 @@ function renderEmailCard(dns, container) {
   );
 
   if (dns.dmarc.found && Object.keys(dns.dmarc.tags || {}).length > 0) {
-    const tagSummary = Object.entries(dns.dmarc.tags)
-      .map(([k, v]) => `${k}=${v}`)
-      .join("; ");
-    list.appendChild(kvRow("DMARC tags", tagSummary));
+    const tagList = el("div", { className: "tag-list" });
+    for (const [k, v] of Object.entries(dns.dmarc.tags)) {
+      tagList.appendChild(el("span", { className: "tag-chip" }, `${k}=${v}`));
+    }
+    list.appendChild(
+      el("li", { className: "kv-row kv-row--stacked" }, [
+        el("span", { className: "kv-key" }, "DMARC tags"),
+        tagList,
+      ])
+    );
   }
 
   const foundSelectors = (dns.dkim.probed || []).filter((d) => d.found);
@@ -240,7 +246,7 @@ function renderOriginAndFindingsCard(report, container) {
     ...(report.dns.caa?.issues || []),
     ...(report.dns.mtaSts?.issues || []),
     ...(report.http.issues || []),
-  ];
+  ].filter((issue) => !(report.http.originLeakWarning && issue.code === "ORIGIN_IP_LEAK_RISK"));
 
   const rank = { error: 0, warn: 1, info: 2, pass: 3 };
   allIssues.sort((a, b) => (rank[a.severity] ?? 9) - (rank[b.severity] ?? 9));
@@ -371,7 +377,7 @@ export function buildMarkdownSummary(report) {
     ...(report.dns.caa?.issues || []),
     ...(report.dns.mtaSts?.issues || []),
     ...(report.http.issues || []),
-  ];
+  ].filter((issue) => !(report.http.originLeakWarning && issue.code === "ORIGIN_IP_LEAK_RISK"));
   if (allIssues.length > 0) {
     lines.push("", "## Findings", "");
     for (const issue of allIssues) {

@@ -3,7 +3,7 @@
 import { createRfcLink } from "./rfcs.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const NODE_W = 232;
+const NODE_W = 268;
 const NODE_H = 64;
 const H_GAP = 64;
 const V_GAP = 18;
@@ -39,7 +39,7 @@ function domEl(tag, attrs = {}, children = []) {
   return node;
 }
 
-function truncateLabel(str, maxLen = 27) {
+function truncateLabel(str, maxLen = 32) {
   if (!str) return "";
   return str.length > maxLen ? `${str.slice(0, maxLen - 1)}…` : str;
 }
@@ -208,6 +208,20 @@ export function renderSpfGraph(spfReport, graphContainer, inspectorContainer) {
   }
 
   const root = buildVisualTree(spfReport.tree, 0);
+  // Merge report-level issues (e.g. LOOKUP_LIMIT_EXCEEDED, MISSING_MX_PROVIDER_IN_SPF)
+  // onto the root node so both the SVG box color and the inspector reflect them.
+  const seenIssues = new Set(root.issues.map((i) => `${i.code}::${i.message}`));
+  for (const issue of spfReport.issues || []) {
+    const key = `${issue.code}::${issue.message}`;
+    if (!seenIssues.has(key)) {
+      seenIssues.add(key);
+      root.issues.push(issue);
+    }
+  }
+  const rootHasErr = root.issues.some((i) => i.severity === "error");
+  const rootHasWarn = root.issues.some((i) => i.severity === "warn");
+  root.status = rootHasErr ? "error" : rootHasWarn ? "warn" : "ok";
+
   const totalLeaves = measureSubtreeLeaves(root);
   const nodes = [];
   const edges = [];
@@ -287,7 +301,7 @@ export function renderSpfGraph(spfReport, graphContainer, inspectorContainer) {
     if (node.isDead) {
       titleAttrs["text-decoration"] = "line-through";
     }
-    g.appendChild(svgEl("text", titleAttrs, truncateLabel(node.domain, 26)));
+    g.appendChild(svgEl("text", titleAttrs, truncateLabel(node.domain, 32)));
 
     const subtitle = node.isDead
       ? "UNREACHABLE (after -all)"

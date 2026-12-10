@@ -66,6 +66,8 @@ async function runLiveScan(rawDomain, pushHistory = true) {
   activeController = new AbortController();
 
   clearError();
+  refs.modePill.hidden = true;
+  refs.modePill.textContent = "";
   setLoading(true, `Running passive DNS & HTTP/TLS X-Ray for ${domain}…`);
   refs.input.value = domain;
 

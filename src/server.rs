@@ -42,6 +42,7 @@ struct ScanQuery {
 #[serde(rename_all = "camelCase")]
 struct HealthResponse {
     status: &'static str,
+    version: &'static str,
     cache_entries: usize,
 }
 
@@ -91,6 +92,7 @@ async fn shutdown_signal() {
 async fn healthz<D: DnsLookup>(State(state): State<AppState<D>>) -> Response {
     let body = HealthResponse {
         status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
         cache_entries: state.scanner.cache().len(),
     };
     let mut resp = (StatusCode::OK, Json(body)).into_response();
@@ -173,12 +175,15 @@ async fn serve_index(RawQuery(raw_query): RawQuery) -> Response {
         return (StatusCode::NOT_FOUND, "index.html missing").into_response();
     };
 
+    let html =
+        String::from_utf8_lossy(&asset.data).replace("{{VERSION}}", env!("CARGO_PKG_VERSION"));
+
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(asset.data.into_owned()))
+        .body(Body::from(html))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
 
     if has_domain_param {
@@ -272,6 +277,7 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["status"], "ok");
+        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(json["cacheEntries"], 0);
     }
 
@@ -361,6 +367,17 @@ mod tests {
             .unwrap();
         assert_eq!(home.status(), StatusCode::OK);
         assert!(home.headers().get("x-robots-tag").is_none());
+        let home_body = String::from_utf8(
+            home.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(home_body.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(!home_body.contains("{{VERSION}}"));
 
         let shared = app
             .oneshot(

@@ -109,7 +109,7 @@ pub async fn analyze_spf<D: DnsLookup + ?Sized>(
 
     let raw_root = spf_records[0].clone();
     let mut active_path = HashSet::new();
-    let tree = eval_node(
+    let mut tree = eval_node(
         dns,
         &domain_lower,
         raw_root.clone(),
@@ -120,11 +120,10 @@ pub async fn analyze_spf<D: DnsLookup + ?Sized>(
     )
     .await;
 
-    let mut issues = root_issues;
-    collect_node_issues(&tree, &mut issues);
+    let mut root_level_issues = root_issues;
 
     if ctx.total_lookups > MAX_DNS_LOOKUPS {
-        issues.push(Issue {
+        root_level_issues.push(Issue {
             code: "LOOKUP_LIMIT_EXCEEDED".to_owned(),
             severity: Severity::Error,
             message: format!(
@@ -133,7 +132,7 @@ pub async fn analyze_spf<D: DnsLookup + ?Sized>(
             ),
         });
     } else if ctx.total_lookups >= 9 {
-        issues.push(Issue {
+        root_level_issues.push(Issue {
             code: "LOOKUP_CLIFF".to_owned(),
             severity: Severity::Warn,
             message: format!(
@@ -144,7 +143,7 @@ pub async fn analyze_spf<D: DnsLookup + ?Sized>(
     }
 
     if ctx.void_lookups > MAX_VOID_LOOKUPS {
-        issues.push(Issue {
+        root_level_issues.push(Issue {
             code: "VOID_LOOKUP_LIMIT_EXCEEDED".to_owned(),
             severity: Severity::Error,
             message: format!(
@@ -154,7 +153,12 @@ pub async fn analyze_spf<D: DnsLookup + ?Sized>(
         });
     }
 
-    check_mx_provider_coverage(mx_records, &ctx.reachable_domains, &mut issues);
+    check_mx_provider_coverage(mx_records, &ctx.reachable_domains, &mut root_level_issues);
+    tree.issues.extend(root_level_issues.iter().cloned());
+    dedup_issues(&mut tree.issues);
+
+    let mut issues = root_level_issues;
+    collect_node_issues(&tree, &mut issues);
     dedup_issues(&mut issues);
 
     SpfReport {
@@ -852,6 +856,15 @@ mod tests {
                 .iter()
                 .any(|i| i.code == "LOOKUP_LIMIT_EXCEEDED" && i.severity == Severity::Error)
         );
+        assert!(
+            report
+                .tree
+                .as_ref()
+                .unwrap()
+                .issues
+                .iter()
+                .any(|i| i.code == "LOOKUP_LIMIT_EXCEEDED" && i.severity == Severity::Error)
+        );
     }
 
     #[tokio::test]
@@ -868,6 +881,15 @@ mod tests {
             assert_eq!(report.total_lookups, count);
             assert!(
                 report
+                    .issues
+                    .iter()
+                    .any(|i| i.code == "LOOKUP_CLIFF" && i.severity == Severity::Warn)
+            );
+            assert!(
+                report
+                    .tree
+                    .as_ref()
+                    .unwrap()
                     .issues
                     .iter()
                     .any(|i| i.code == "LOOKUP_CLIFF" && i.severity == Severity::Warn)

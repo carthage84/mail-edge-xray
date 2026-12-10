@@ -366,9 +366,14 @@
     margin-block-end: 1.25rem;
   }
 
-  .panel h2 {
+  .panel h2,
+  .section-heading {
     font-family: var(--font-mono);
     font-size: 1.02rem;
+    margin-block-end: 0.65rem;
+  }
+
+  .panel h2 {
     margin-block-end: 0.25rem;
   }
 
@@ -586,6 +591,29 @@
     word-break: break-word;
   }
 
+  .kv-row--stacked {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.35rem;
+  }
+
+  .tag-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+
+  .tag-chip {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    padding: 0.14rem 0.45rem;
+    border-radius: 4px;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+
   .pill, .badge {
     display: inline-flex;
     align-items: center;
@@ -715,6 +743,10 @@
 }
 
 @layer utilities {
+  [hidden] {
+    display: none !important;
+  }
+
   .visually-hidden:where(:not(:focus-within, :active)) {
     position: absolute !important;
     clip-path: inset(50%) !important;

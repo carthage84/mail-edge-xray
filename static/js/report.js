@@ -335,6 +335,7 @@ export function renderReport(report, isDemo, refs) {
     refs.modePill.textContent = "CACHED";
     refs.modePill.hidden = false;
   } else {
+    refs.modePill.textContent = "";
     refs.modePill.hidden = true;
   }
 

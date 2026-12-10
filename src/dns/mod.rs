@@ -1,5 +1,7 @@
 //! Asynchronous DNS lookup abstraction and Hickory resolver implementation.
 
+pub mod spf;
+
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 

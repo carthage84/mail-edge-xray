@@ -127,18 +127,19 @@ pub async fn probe_dkim<D: DnsLookup + ?Sized>(
         async move {
             let (cname_res, txt_res) = tokio::join!(dns.cname(&fqdn), dns.txt(&fqdn));
 
-            if let Ok(Some(target)) = cname_res {
-                return DkimProbeResult {
-                    selector: selector.to_owned(),
-                    found: true,
-                    record_type: Some("CNAME".to_owned()),
-                    target: Some(target),
-                };
-            }
+            let has_dkim_txt = txt_res
+                .as_ref()
+                .is_ok_and(|records| records.iter().any(|rec| looks_like_dkim_txt(rec)));
 
-            if let Ok(records) = txt_res
-                && records.iter().any(|rec| looks_like_dkim_txt(rec))
-            {
+            if has_dkim_txt {
+                if let Ok(Some(target)) = cname_res {
+                    return DkimProbeResult {
+                        selector: selector.to_owned(),
+                        found: true,
+                        record_type: Some("CNAME".to_owned()),
+                        target: Some(target),
+                    };
+                }
                 return DkimProbeResult {
                     selector: selector.to_owned(),
                     found: true,
@@ -203,9 +204,17 @@ mod tests {
                 "selector1._domainkey.example.com",
                 Some("selector1-example-com._domainkey.example.onmicrosoft.com"),
             )
+            .with_txt(
+                "selector1._domainkey.example.com",
+                vec!["v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC"],
+            )
             .with_cname(
                 "selector2._domainkey.example.com",
                 Some("selector2-example-com._domainkey.example.onmicrosoft.com"),
+            )
+            .with_txt(
+                "selector2._domainkey.example.com",
+                vec!["v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQD"],
             );
 
         let res = probe_dkim(&dns, "example.com", "Microsoft 365", true, &[]).await;
@@ -331,10 +340,15 @@ mod tests {
 
     #[tokio::test]
     async fn probe_dkim_discovers_hubspot_selector_from_spf_context() {
-        let dns = MockDns::new().with_cname(
-            "hs1._domainkey.example.com",
-            Some("hs1-example-com.dkim.hubspotemail.net"),
-        );
+        let dns = MockDns::new()
+            .with_cname(
+                "hs1._domainkey.example.com",
+                Some("hs1-example-com.dkim.hubspotemail.net"),
+            )
+            .with_txt(
+                "hs1._domainkey.example.com",
+                vec!["v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC"],
+            );
         let spf_domains = vec!["example.com".to_owned(), "1234.hubspotemail.net".to_owned()];
 
         let res = probe_dkim(&dns, "example.com", "Google Workspace", true, &spf_domains).await;
@@ -346,5 +360,25 @@ mod tests {
             .unwrap();
         assert!(hs1.found);
         assert_eq!(hs1.record_type.as_deref(), Some("CNAME"));
+    }
+
+    #[tokio::test]
+    async fn wildcard_cname_without_dkim_txt_is_not_counted_as_found() {
+        let dns = MockDns::new()
+            .with_cname("s1._domainkey.example.com", Some("example.com"))
+            .with_txt("s1._domainkey.example.com", vec!["v=spf1 -all"])
+            .with_cname("s2._domainkey.example.com", Some("example.com"));
+
+        let res = probe_dkim(&dns, "example.com", "Self-hosted / Other", true, &[]).await;
+        for selector in ["s1", "s2"] {
+            let item = res
+                .report
+                .probed
+                .iter()
+                .find(|r| r.selector == selector)
+                .unwrap();
+            assert!(!item.found, "{selector} should not be marked found");
+            assert!(item.record_type.is_none());
+        }
     }
 }

@@ -5,6 +5,18 @@ All notable changes to **Mail & Edge X-Ray** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-10
+
+### Added
+- **Dynamic Version Exposure:** Inject `Cargo.toml` package version (`env!("CARGO_PKG_VERSION")`) into the UI `.brand-tag` badge and `/healthz` JSON response.
+
+### Fixed
+- **DKIM Wildcard CNAME False Positives:** Require a valid DKIM TXT record (`v=DKIM1` / `p=`) alongside CNAME hits when probing selectors, eliminating false positives from wildcard CNAMEs and flagging dangling/unactivated selector CNAMEs.
+- **SPF Root Node Status:** Attach root-level SPF issues (`LOOKUP_LIMIT_EXCEEDED`, `LOOKUP_CLIFF`, `MISSING_MX_PROVIDER_IN_SPF`) to the root SPF tree node so the SVG root box color and node inspector reflect root-level errors.
+- **IPv6 SSRF Hardening:** Block 6to4 (`2002::/16`), Teredo (`2001::/32`), and deprecated site-local (`fec0::/10`) IPv6 ranges in `net_guard`.
+- **UI & SVG Polish:** Restored sequential section numbering (`1.` / `2.` / `3.`), widened SVG SPF nodes (`NODE_W = 268`) to avoid label truncation, synchronously cleared the `SYNTHETIC DEMO` badge on live scan start, deduplicated `ORIGIN_IP_LEAK_RISK` findings, prevented mid-word breaks on DMARC tags, and added `[hidden] { display: none !important; }` so hidden pills do not render empty frames.
+- **Deployment:** Updated `deploy/nginx-xray.conf.example` to use the modern `http2 on;` directive instead of deprecated `listen ... http2`.
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

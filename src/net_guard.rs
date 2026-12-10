@@ -196,9 +196,17 @@ fn classify_v6(ip: Ipv6Addr) -> Option<IpRejectReason> {
     if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
         return Some(IpRejectReason::Reserved);
     }
+    // 2001::/32 (Teredo tunneling, RFC 4380)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return Some(IpRejectReason::Reserved);
+    }
     // 2001:db8::/32 (Documentation)
     if segs[0] == 0x2001 && segs[1] == 0x0db8 {
         return Some(IpRejectReason::Documentation);
+    }
+    // 2002::/16 (6to4 tunneling, RFC 3056)
+    if segs[0] == 0x2002 {
+        return Some(IpRejectReason::Reserved);
     }
     // fc00::/7 (Unique local address)
     if (segs[0] & 0xfe00) == 0xfc00 {
@@ -207,6 +215,10 @@ fn classify_v6(ip: Ipv6Addr) -> Option<IpRejectReason> {
     // fe80::/10 (Link-local unicast)
     if (segs[0] & 0xffc0) == 0xfe80 {
         return Some(IpRejectReason::LinkLocal);
+    }
+    // fec0::/10 (Deprecated site-local, RFC 3879)
+    if (segs[0] & 0xffc0) == 0xfec0 {
+        return Some(IpRejectReason::Private);
     }
     // ff00::/8 (Multicast)
     if (segs[0] & 0xff00) == 0xff00 {
@@ -276,16 +288,20 @@ mod tests {
             ("::ffff:8.8.8.8", IpRejectReason::Ipv4Mapped),
             ("64:ff9b::1.1.1.1", IpRejectReason::Nat64WellKnown),
             ("100::1", IpRejectReason::Reserved),
+            ("2001::1", IpRejectReason::Reserved),
             ("2001:db8::1", IpRejectReason::Documentation),
+            ("2002:c0a8:0101::1", IpRejectReason::Reserved),
             ("fc00::1", IpRejectReason::Private),
             ("fd12:3456::1", IpRejectReason::Private),
             ("fe80::1", IpRejectReason::LinkLocal),
+            ("fec0::1", IpRejectReason::Private),
             ("ff02::1", IpRejectReason::Multicast),
         ];
 
         for (addr, expected) in cases {
             assert_eq!(classify_non_global_ip(ip(addr)), Some(expected), "{addr}");
         }
+        assert!(is_public_global_ip(ip("2001:4860:4860::8888")));
     }
 
     #[test]

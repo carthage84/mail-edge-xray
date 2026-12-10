@@ -18,7 +18,7 @@
       <div class="brand">
         <span class="brand-prompt" aria-hidden="true">&gt;_</span>
         <span class="brand-name">mail-edge-xray</span>
-        <span class="brand-tag">v0.1</span>
+        <span class="brand-tag">v{{VERSION}}</span>
       </div>
       <nav aria-label="Primary">
         <a class="nav-link" href="https://github.com/carthage84/mail-edge-xray" target="_blank" rel="noopener noreferrer">GitHub</a>
@@ -95,10 +95,13 @@
         <div id="spf-inspector" class="spf-inspector" aria-live="polite"></div>
       </section>
 
-      <section id="cards-section" class="cards-grid" aria-label="Detailed audit results">
-        <article id="card-email" class="panel card"></article>
-        <article id="card-http" class="panel card"></article>
-        <article id="card-origin" class="panel card"></article>
+      <section id="audit-section" aria-labelledby="audit-heading">
+        <h2 id="audit-heading" class="section-heading">2. Detailed Audit</h2>
+        <div id="cards-section" class="cards-grid" aria-label="Detailed audit results">
+          <article id="card-email" class="panel card"></article>
+          <article id="card-http" class="panel card"></article>
+          <article id="card-origin" class="panel card"></article>
+        </div>
       </section>
 
       <section id="fixes-section" class="panel" aria-labelledby="fixes-heading">

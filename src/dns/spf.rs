@@ -754,6 +754,26 @@ fn dedup_issues(issues: &mut Vec<Issue>) {
     issues.retain(|issue| seen.insert((issue.code.clone(), issue.message.clone())));
 }
 
+/// Collects all unique lowercased domains present in the SPF tree in pre-order.
+pub fn collect_spf_domains(report: &SpfReport) -> Vec<String> {
+    fn walk(node: &SpfNode, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        let lower = node.domain.to_ascii_lowercase();
+        if seen.insert(lower.clone()) {
+            out.push(lower);
+        }
+        for child in &node.children {
+            walk(child, seen, out);
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(tree) = &report.tree {
+        walk(tree, &mut seen, &mut out);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1030,6 +1050,27 @@ mod tests {
                 .issues
                 .iter()
                 .any(|i| i.code == "QUERY_BUDGET_EXCEEDED")
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_spf_domains_returns_unique_preorder_domains() {
+        let dns = MockDns::new()
+            .with_txt(
+                "example.com",
+                vec!["v=spf1 include:_spf.google.com include:servers.mcsv.net ~all"],
+            )
+            .with_txt("_spf.google.com", vec!["v=spf1 ip4:35.190.247.0/24 ~all"])
+            .with_txt("servers.mcsv.net", vec!["v=spf1 ip4:205.201.128.0/20 ~all"]);
+
+        let report = analyze_spf(&dns, "example.com", &[mx("aspmx.l.google.com")]).await;
+        assert_eq!(
+            collect_spf_domains(&report),
+            vec![
+                "example.com".to_owned(),
+                "_spf.google.com".to_owned(),
+                "servers.mcsv.net".to_owned()
+            ]
         );
     }
 }

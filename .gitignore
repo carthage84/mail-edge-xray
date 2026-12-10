@@ -1,5 +1,6 @@
 /target
 .env
+deploy/local/
 *.log
 .DS_Store
 Thumbs.db

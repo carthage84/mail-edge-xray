@@ -1,0 +1,36 @@
+[Unit]
+Description=Mail & Edge X-Ray (Passive DNS/SPF Graph & HTTP Security Auditor)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xray
+Group=xray
+EnvironmentFile=-/etc/mail-edge-xray/xray.env
+ExecStart=/usr/local/bin/mail-edge-xray serve
+Restart=on-failure
+RestartSec=3
+
+# Resource limits
+MemoryMax=128M
+TasksMax=64
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

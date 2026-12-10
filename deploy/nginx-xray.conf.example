@@ -1,0 +1,86 @@
+# Mail & Edge X-Ray — nginx reverse-proxy example template
+#
+# Place the `limit_req_zone` directive in your `http {}` context (e.g. /etc/nginx/nginx.conf
+# or /etc/nginx/conf.d/xray-ratelimit.conf).
+limit_req_zone $binary_remote_addr zone=xray_api:10m rate=10r/m;
+
+# ---------------------------------------------------------------------------
+# Option A: Dedicated subdomain (e.g. https://xray.example.com)
+# Note: requires its own TLS certificate and its own HSTS header if the
+# parent domain does not set `includeSubDomains`.
+# ---------------------------------------------------------------------------
+server {
+    listen 80;
+    listen [::]:80;
+    server_name xray.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name xray.example.com;
+
+    ssl_certificate /etc/letsencrypt/live/xray.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/xray.example.com/privkey.pem;
+
+    server_tokens off;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+    location = /api/scan {
+        limit_req zone=xray_api burst=10 nodelay;
+        limit_req_status 429;
+
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 15s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Option B: Subpath inside an existing HTTPS vhost (e.g. https://example.com/xray/)
+# Uses relative `./api/scan` paths in the frontend, so no separate TLS cert is needed.
+# ---------------------------------------------------------------------------
+# location = /xray {
+#     return 301 /xray/;
+# }
+#
+# location = /xray/api/scan {
+#     limit_req zone=xray_api burst=10 nodelay;
+#     limit_req_status 429;
+#
+#     proxy_pass http://127.0.0.1:8787/api/scan;
+#     proxy_http_version 1.1;
+#     proxy_set_header Host $host;
+#     proxy_set_header X-Real-IP $remote_addr;
+#     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#     proxy_set_header X-Forwarded-Proto $scheme;
+#     proxy_read_timeout 15s;
+# }
+#
+# location /xray/ {
+#     proxy_pass http://127.0.0.1:8787/;
+#     proxy_http_version 1.1;
+#     proxy_set_header Host $host;
+#     proxy_set_header X-Real-IP $remote_addr;
+#     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#     proxy_set_header X-Forwarded-Proto $scheme;
+# }

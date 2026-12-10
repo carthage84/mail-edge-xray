@@ -141,7 +141,7 @@ sudo cp .env.example /etc/mail-edge-xray/xray.env
 # Edit /etc/mail-edge-xray/xray.env (set XRAY_BLOCKED_IPS=<YOUR_VPS_IP>)
 ```
 
-3. Install [`deploy/mail-edge-xray.service`](deploy/mail-edge-xray.service) and [`deploy/nginx-xray.conf`](deploy/nginx-xray.conf):
+3. Install [`deploy/mail-edge-xray.service`](deploy/mail-edge-xray.service) and [`deploy/nginx-xray.conf.example`](deploy/nginx-xray.conf.example):
 
 ```sh
 sudo cp deploy/mail-edge-xray.service /etc/systemd/system/mail-edge-xray.service

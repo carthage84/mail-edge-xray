@@ -8,6 +8,7 @@ description = "Passive DNS/SPF lookup graph, email authentication, and HTTP secu
 [dependencies]
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 hickory-resolver = "0.26"
 idna = "1"

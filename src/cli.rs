@@ -28,7 +28,7 @@ pub struct Cli {
 /// Available CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Start the HTTP web UI and `/api/scan` server (wired in Branch #6).
+    /// Start the HTTP web UI and `/api/scan` server.
     Serve,
 
     /// Scan a single domain.
@@ -254,13 +254,7 @@ pub fn format_markdown(report: &ScanReport) -> String {
 pub async fn run_cli(cli: Cli, config: AppConfig) -> Result<(), String> {
     let command = cli.command.unwrap_or(Command::Serve);
     match command {
-        Command::Serve => {
-            println!(
-                "HTTP server mode is configured for {} (HTTP endpoints will be wired in the next branch).",
-                config.bind_addr
-            );
-            Ok(())
-        }
+        Command::Serve => crate::server::serve(config).await,
         Command::Scan {
             domain,
             format,

@@ -4,6 +4,7 @@ pub mod dkim;
 pub mod dmarc;
 pub mod mx;
 pub mod spf;
+pub mod transport;
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -39,6 +40,7 @@ pub trait DnsLookup: Send + Sync {
     async fn mx(&self, domain: &str) -> Result<Vec<MxRecord>, DnsError>;
     async fn ips(&self, domain: &str) -> Result<Vec<IpAddr>, DnsError>;
     async fn cname(&self, domain: &str) -> Result<Option<String>, DnsError>;
+    async fn caa(&self, domain: &str) -> Result<Vec<String>, DnsError>;
 }
 
 /// Production DNS resolver backed by `hickory-resolver`.
@@ -209,6 +211,32 @@ impl DnsLookup for HickoryDns {
             },
         }
     }
+
+    async fn caa(&self, domain: &str) -> Result<Vec<String>, DnsError> {
+        let lookup = self
+            .resolver
+            .lookup(fqdn(domain), RecordType::CAA)
+            .await
+            .map_err(map_net_error)?;
+
+        let records: Vec<String> = lookup
+            .answers()
+            .iter()
+            .filter_map(|record| {
+                if let RData::CAA(caa) = &record.data {
+                    Some(caa.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if records.is_empty() {
+            Err(DnsError::NoData)
+        } else {
+            Ok(records)
+        }
+    }
 }
 
 fn fqdn(domain: &str) -> String {
@@ -247,6 +275,7 @@ pub mod mock {
         mx: HashMap<String, Result<Vec<MxRecord>, DnsError>>,
         ips: HashMap<String, Result<Vec<IpAddr>, DnsError>>,
         cname: HashMap<String, Result<Option<String>, DnsError>>,
+        caa: HashMap<String, Result<Vec<String>, DnsError>>,
         queries: AtomicUsize,
     }
 
@@ -296,6 +325,14 @@ pub mod mock {
             self
         }
 
+        pub fn with_caa(mut self, domain: &str, records: Vec<&str>) -> Self {
+            self.caa.insert(
+                domain.to_ascii_lowercase(),
+                Ok(records.into_iter().map(str::to_owned).collect()),
+            );
+            self
+        }
+
         pub fn query_count(&self) -> usize {
             self.queries.load(Ordering::SeqCst)
         }
@@ -333,6 +370,14 @@ pub mod mock {
                 .get(&domain.to_ascii_lowercase())
                 .cloned()
                 .unwrap_or(Ok(None))
+        }
+
+        async fn caa(&self, domain: &str) -> Result<Vec<String>, DnsError> {
+            self.queries.fetch_add(1, Ordering::SeqCst);
+            self.caa
+                .get(&domain.to_ascii_lowercase())
+                .cloned()
+                .unwrap_or(Err(DnsError::NoData))
         }
     }
 }

@@ -66,6 +66,29 @@ pub struct DnsReport {
     pub spf: SpfReport,
     pub dmarc: DmarcReport,
     pub dkim: DkimReport,
+    pub caa: CaaReport,
+    pub mta_sts: MtaStsReport,
+}
+
+/// CAA (Certificate Authority Authorization) audit report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaaReport {
+    pub found: bool,
+    pub records: Vec<String>,
+    pub issues: Vec<Issue>,
+}
+
+/// Passive MTA-STS (`_mta-sts`) and SMTP TLS-RPT (`_smtp._tls`) report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MtaStsReport {
+    pub found: bool,
+    pub id: Option<String>,
+    pub raw: Option<String>,
+    pub tls_rpt_found: bool,
+    pub tls_rpt_raw: Option<String>,
+    pub issues: Vec<Issue>,
 }
 
 /// Single MX record entry.
@@ -286,6 +309,19 @@ mod tests {
                         target: None,
                     }],
                 },
+                caa: CaaReport {
+                    found: true,
+                    records: vec!["0 issue \"letsencrypt.org\"".to_owned()],
+                    issues: vec![],
+                },
+                mta_sts: MtaStsReport {
+                    found: true,
+                    id: Some("20261210".to_owned()),
+                    raw: Some("v=STSv1; id=20261210".to_owned()),
+                    tls_rpt_found: true,
+                    tls_rpt_raw: Some("v=TLSRPTv1; rua=mailto:tlsrpt@example.com".to_owned()),
+                    issues: vec![],
+                },
             },
             http: HttpReport {
                 redirect_chain: vec![RedirectHop {
@@ -362,6 +398,10 @@ mod tests {
             "include"
         );
         assert_eq!(json["dns"]["dkim"]["probed"][0]["type"], "TXT");
+        assert!(json["dns"].get("caa").is_some());
+        assert!(json["dns"].get("mtaSts").is_some());
+        assert!(json["dns"]["mtaSts"].get("tlsRptFound").is_some());
+        assert!(json["dns"]["mtaSts"].get("tlsRptRaw").is_some());
         assert!(json["http"].get("redirectChain").is_some());
         assert!(json["http"]["serverHeaders"].get("xPoweredBy").is_some());
         assert!(

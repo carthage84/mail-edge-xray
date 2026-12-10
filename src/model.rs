@@ -66,6 +66,29 @@ pub struct DnsReport {
     pub spf: SpfReport,
     pub dmarc: DmarcReport,
     pub dkim: DkimReport,
+    pub caa: CaaReport,
+    pub mta_sts: MtaStsReport,
+}
+
+/// CAA (Certificate Authority Authorization) audit report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaaReport {
+    pub found: bool,
+    pub records: Vec<String>,
+    pub issues: Vec<Issue>,
+}
+
+/// Passive MTA-STS (`_mta-sts`) and SMTP TLS-RPT (`_smtp._tls`) report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MtaStsReport {
+    pub found: bool,
+    pub id: Option<String>,
+    pub raw: Option<String>,
+    pub tls_rpt_found: bool,
+    pub tls_rpt_raw: Option<String>,
+    pub issues: Vec<Issue>,
 }
 
 /// Single MX record entry.
@@ -174,6 +197,7 @@ pub struct TlsInfo {
     pub issuer: Option<String>,
     pub san_matches: bool,
     pub protocol: Option<String>,
+    pub tls_version: Option<String>,
 }
 
 /// Server banner headers that may leak software versions.
@@ -209,6 +233,8 @@ pub struct HeaderCheck {
 pub struct CacheInfo {
     pub cache_control: Option<String>,
     pub cf_cache_status: Option<String>,
+    pub detected_cdn: Option<String>,
+    pub x_cache: Option<String>,
     pub sets_cookie_on_home: bool,
 }
 
@@ -283,6 +309,19 @@ mod tests {
                         target: None,
                     }],
                 },
+                caa: CaaReport {
+                    found: true,
+                    records: vec!["0 issue \"letsencrypt.org\"".to_owned()],
+                    issues: vec![],
+                },
+                mta_sts: MtaStsReport {
+                    found: true,
+                    id: Some("20261210".to_owned()),
+                    raw: Some("v=STSv1; id=20261210".to_owned()),
+                    tls_rpt_found: true,
+                    tls_rpt_raw: Some("v=TLSRPTv1; rua=mailto:tlsrpt@example.com".to_owned()),
+                    issues: vec![],
+                },
             },
             http: HttpReport {
                 redirect_chain: vec![RedirectHop {
@@ -297,6 +336,7 @@ mod tests {
                     issuer: Some("Let's Encrypt".to_owned()),
                     san_matches: true,
                     protocol: Some("h2".to_owned()),
+                    tls_version: Some("TLSv1.3".to_owned()),
                 }),
                 server_headers: ServerHeaders {
                     server: Some("nginx".to_owned()),
@@ -327,6 +367,8 @@ mod tests {
                 cache: CacheInfo {
                     cache_control: None,
                     cf_cache_status: None,
+                    detected_cdn: Some("Cloudflare".to_owned()),
+                    x_cache: None,
                     sets_cookie_on_home: false,
                 },
                 origin_leak_warning: None,
@@ -356,6 +398,10 @@ mod tests {
             "include"
         );
         assert_eq!(json["dns"]["dkim"]["probed"][0]["type"], "TXT");
+        assert!(json["dns"].get("caa").is_some());
+        assert!(json["dns"].get("mtaSts").is_some());
+        assert!(json["dns"]["mtaSts"].get("tlsRptFound").is_some());
+        assert!(json["dns"]["mtaSts"].get("tlsRptRaw").is_some());
         assert!(json["http"].get("redirectChain").is_some());
         assert!(json["http"]["serverHeaders"].get("xPoweredBy").is_some());
         assert!(
@@ -368,7 +414,10 @@ mod tests {
                 .get("permissionsPolicy")
                 .is_some()
         );
+        assert!(json["http"]["tls"].get("tlsVersion").is_some());
         assert!(json["http"]["cache"].get("cfCacheStatus").is_some());
+        assert!(json["http"]["cache"].get("detectedCdn").is_some());
+        assert!(json["http"]["cache"].get("xCache").is_some());
         assert!(json["http"]["cache"].get("setsCookieOnHome").is_some());
         assert!(json["http"].get("originLeakWarning").is_some());
         assert_eq!(json["fixes"][0]["severity"], "warn");

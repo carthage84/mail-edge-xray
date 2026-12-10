@@ -10,3 +10,4 @@ pub mod http_probe;
 pub mod model;
 pub mod net_guard;
 pub mod scanner;
+pub mod server;

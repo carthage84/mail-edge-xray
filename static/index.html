@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mail &amp; Edge X-Ray — Interactive SPF Graph &amp; Security Auditor</title>
+  <meta name="description" content="Passive DNS/SPF lookup tree visualizer, MX/DKIM/DMARC auditor, and HTTP security header, TLS, cache &amp; origin leak checker.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+  <a class="visually-hidden skip-link" href="#main-content">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <span class="brand-prompt" aria-hidden="true">&gt;_</span>
+        <span class="brand-name">mail-edge-xray</span>
+        <span class="brand-tag">v0.1</span>
+      </div>
+      <nav aria-label="Primary">
+        <a class="nav-link" href="https://github.com/carthage84/mail-edge-xray" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a class="nav-link" href="https://badtrip.software" target="_blank" rel="noopener noreferrer">badtrip.software</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="container">
+    <section class="hero">
+      <h1>Mail &amp; Edge X-Ray</h1>
+      <p class="hero-sub">
+        Passive, zero-fluff audit of your <strong>SPF lookup tree</strong>, <strong>MX / DKIM / DMARC</strong>,
+        <strong>TLS &amp; HTTP security headers</strong>, edge caching, and Cloudflare origin-IP exposure.
+      </p>
+
+      <form id="scan-form" class="scan-form" novalidate>
+        <label for="domain-input" class="visually-hidden">Target domain name</label>
+        <input
+          id="domain-input"
+          name="domain"
+          type="text"
+          inputmode="url"
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+          placeholder="Enter domain (e.g. badtrip.software)"
+          required
+        >
+        <button id="scan-submit" type="submit" class="btn btn--primary">Run X-Ray →</button>
+      </form>
+
+      <div class="demo-bar" aria-label="Quick demo presets">
+        <span class="demo-label">Try:</span>
+        <button type="button" class="chip chip--live" data-live-domain="badtrip.software">badtrip.software</button>
+        <button type="button" class="chip" data-fixture="broken-spf">Demo: Broken SPF (-all trap)</button>
+        <button type="button" class="chip" data-fixture="permerror-11">Demo: 11/10 SPF PermError</button>
+        <button type="button" class="chip" data-fixture="missing-google">Demo: Missing Google SPF</button>
+      </div>
+
+      <p id="status-bar" class="status-bar" aria-live="polite"></p>
+      <div id="error-banner" class="error-banner" role="alert" hidden></div>
+    </section>
+
+    <div id="report-root" class="report-root" hidden>
+      <section id="report-header" class="report-header" aria-label="Scan summary">
+        <div class="report-title-group">
+          <div id="grade-badge" class="grade-badge" aria-label="Overall grade">-</div>
+          <div>
+            <div class="report-domain-row">
+              <h2 id="report-domain" class="report-domain"></h2>
+              <span id="report-mode-pill" class="pill" hidden></span>
+            </div>
+            <p id="report-meta" class="report-meta"></p>
+          </div>
+        </div>
+        <div class="report-actions">
+          <button id="btn-copy-md" type="button" class="btn btn--ghost">Copy Markdown Summary</button>
+          <button id="btn-print" type="button" class="btn btn--ghost">Print / Save PDF</button>
+          <button id="btn-share" type="button" class="btn btn--ghost">Share Link</button>
+        </div>
+      </section>
+
+      <section id="spf-section" class="panel" aria-labelledby="spf-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="spf-heading">1. SPF Lookup Tree (<a href="https://datatracker.ietf.org/doc/html/rfc7208" target="_blank" rel="noopener noreferrer">RFC 7208</a>)</h2>
+            <p class="panel-sub">Click any node in the graph to inspect its raw TXT record, IP ranges, and issues.</p>
+          </div>
+          <div id="spf-meter" class="spf-meter"></div>
+        </div>
+
+        <div id="spf-graph-wrap" class="spf-graph-wrap scroller"></div>
+        <div id="spf-inspector" class="spf-inspector" aria-live="polite"></div>
+      </section>
+
+      <section id="cards-section" class="cards-grid" aria-label="Detailed audit results">
+        <article id="card-email" class="panel card"></article>
+        <article id="card-http" class="panel card"></article>
+        <article id="card-origin" class="panel card"></article>
+      </section>
+
+      <section id="fixes-section" class="panel" aria-labelledby="fixes-heading">
+        <div class="panel-head">
+          <div>
+            <h2 id="fixes-heading">3. Minimal Fix Patch</h2>
+            <p class="panel-sub">Minimal, copy-pasteable DNS and nginx changes for the issues detected above.</p>
+          </div>
+        </div>
+        <div id="fixes-list" class="fixes-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="rfc-strip" aria-label="Standards and RFC references">
+        <span class="rfc-strip-label">Standards &amp; RFCs:</span>
+        <a href="https://datatracker.ietf.org/doc/html/rfc7208" target="_blank" rel="noopener noreferrer">RFC 7208 (SPF)</a>
+        <a href="https://datatracker.ietf.org/doc/html/rfc7489" target="_blank" rel="noopener noreferrer">RFC 7489 (DMARC)</a>
+        <a href="https://datatracker.ietf.org/doc/html/rfc6376" target="_blank" rel="noopener noreferrer">RFC 6376 (DKIM)</a>
+        <a href="https://datatracker.ietf.org/doc/html/rfc7505" target="_blank" rel="noopener noreferrer">RFC 7505 (Null MX)</a>
+        <a href="https://datatracker.ietf.org/doc/html/rfc8659" target="_blank" rel="noopener noreferrer">RFC 8659 (CAA)</a>
+        <a href="https://datatracker.ietf.org/doc/html/rfc8461" target="_blank" rel="noopener noreferrer">RFC 8461 (MTA-STS)</a>
+        <a href="https://datatracker.ietf.org/doc/html/rfc8460" target="_blank" rel="noopener noreferrer">RFC 8460 (TLS-RPT)</a>
+        <a href="https://datatracker.ietf.org/doc/html/rfc6797" target="_blank" rel="noopener noreferrer">RFC 6797 (HSTS)</a>
+        <a href="https://datatracker.ietf.org/doc/html/rfc8446" target="_blank" rel="noopener noreferrer">RFC 8446 (TLS 1.3)</a>
+        <a href="https://datatracker.ietf.org/doc/html/rfc9110" target="_blank" rel="noopener noreferrer">RFC 9110/9111 (HTTP)</a>
+      </div>
+      <p>
+        Built by <strong>Tomasz Urban</strong> · <strong>BadTrip Software</strong> — 15+ yrs backend &amp; Linux.
+        Want these fixed properly in a 48h sprint instead of wrestling DNS/nginx yourself?
+        <a href="https://badtrip.software" target="_blank" rel="noopener noreferrer">badtrip.software →</a>
+      </p>
+    </div>
+  </footer>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

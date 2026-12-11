@@ -267,7 +267,7 @@ fn eval_node<'a, D: DnsLookup + ?Sized>(
                             "'+all' in {domain_lower} permits any server on the internet to send mail for this domain."
                         ),
                     });
-                } else if qualifier == '?' {
+                } else if qualifier == '?' && is_effective_terminal {
                     node_issues.push(Issue {
                         code: "NEUTRAL_ALL".to_owned(),
                         severity: Severity::Warn,
@@ -418,8 +418,10 @@ fn eval_node<'a, D: DnsLookup + ?Sized>(
 
             node_issues.push(Issue {
                 code: "UNKNOWN_MECHANISM".to_owned(),
-                severity: Severity::Warn,
-                message: format!("Unrecognized SPF token '{token}' in {domain_lower}."),
+                severity: Severity::Error,
+                message: format!(
+                    "Unrecognized SPF token '{token}' in {domain_lower} causes an immediate PermError (RFC 7208 §4.6.1/§8.1)."
+                ),
             });
             mechanisms.push(SpfMechanism {
                 raw: token.to_owned(),
@@ -1093,6 +1095,60 @@ mod tests {
                 "_spf.google.com".to_owned(),
                 "servers.mcsv.net".to_owned()
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_mechanism_is_permerror() {
+        let dns = MockDns::new()
+            .with_txt(
+                "example.com",
+                vec!["v=spf1 include:_spf.google.com -all, include:customer-spf.webshipper.com"],
+            )
+            .with_txt("_spf.google.com", vec!["v=spf1 ip4:35.190.247.0/24 ~all"]);
+
+        let report = analyze_spf(&dns, "example.com", &[mx("aspmx.l.google.com")]).await;
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == "UNKNOWN_MECHANISM" && i.severity == Severity::Error),
+            "expected UNKNOWN_MECHANISM Error in {:?}",
+            report.issues
+        );
+    }
+
+    #[tokio::test]
+    async fn neutral_all_in_include_is_ignored_while_root_and_plus_all_flag() {
+        // Child include with ?all should not trigger NEUTRAL_ALL on parent.
+        let dns_include_neutral = MockDns::new()
+            .with_txt("example.com", vec!["v=spf1 include:_spf-eu.ionos.com ~all"])
+            .with_txt("_spf-eu.ionos.com", vec!["v=spf1 ip4:212.227.15.0/24 ?all"]);
+        let r1 = analyze_spf(&dns_include_neutral, "example.com", &[mx("mx.example.com")]).await;
+        assert!(
+            !r1.issues.iter().any(|i| i.code == "NEUTRAL_ALL"),
+            "unexpected NEUTRAL_ALL for included ?all: {:?}",
+            r1.issues
+        );
+
+        // Root ?all must still trigger NEUTRAL_ALL.
+        let dns_root_neutral = MockDns::new().with_txt("example.com", vec!["v=spf1 ?all"]);
+        let r2 = analyze_spf(&dns_root_neutral, "example.com", &[mx("mx.example.com")]).await;
+        assert!(
+            r2.issues
+                .iter()
+                .any(|i| i.code == "NEUTRAL_ALL" && i.severity == Severity::Warn)
+        );
+
+        // Child include with +all must still trigger PLUS_ALL Error.
+        let dns_include_plus = MockDns::new()
+            .with_txt("example.com", vec!["v=spf1 include:bad.test ~all"])
+            .with_txt("bad.test", vec!["v=spf1 +all"]);
+        let r3 = analyze_spf(&dns_include_plus, "example.com", &[mx("mx.example.com")]).await;
+        assert!(
+            r3.issues
+                .iter()
+                .any(|i| i.code == "PLUS_ALL" && i.severity == Severity::Error)
         );
     }
 }

@@ -120,11 +120,17 @@ fn validate_dmarc_tags(
     match tags.get("p").map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("none") => {
             let has_rua = tags.get("rua").is_some_and(|v| !v.trim().is_empty());
+            let has_ruf = tags.get("ruf").is_some_and(|v| !v.trim().is_empty());
             if !has_rua {
+                let message = if has_ruf {
+                    "DMARC policy is p=none with ruf= but no rua=; Gmail, Microsoft, and Yahoo ignore forensic (ruf=) reports and only send aggregate (rua=) reports.".to_owned()
+                } else {
+                    "DMARC policy is p=none without rua=; monitoring is enabled, but nobody receives aggregate reports.".to_owned()
+                };
                 issues.push(Issue {
                     code: "DMARC_NONE_NO_RUA".to_owned(),
                     severity: Severity::Warn,
-                    message: "DMARC policy is p=none without rua=; monitoring is enabled, but nobody receives aggregate reports.".to_owned(),
+                    message,
                 });
             } else {
                 issues.push(Issue {
@@ -258,6 +264,22 @@ mod tests {
                 .iter()
                 .any(|i| i.code == "DMARC_MONITORING_ONLY" && i.severity == Severity::Info)
         );
+    }
+
+    #[tokio::test]
+    async fn p_none_with_ruf_without_rua_explains_forensic_ignored() {
+        let dns = MockDns::new().with_txt(
+            "_dmarc.c.test",
+            vec!["v=DMARC1; p=none; pct=100; ruf=mailto:ben@c.test; fo=1"],
+        );
+        let report = analyze_dmarc(&dns, "c.test", true).await;
+        let issue = report
+            .issues
+            .iter()
+            .find(|i| i.code == "DMARC_NONE_NO_RUA" && i.severity == Severity::Warn)
+            .expect("DMARC_NONE_NO_RUA warning");
+        assert!(issue.message.contains("forensic (ruf=)"));
+        assert!(issue.message.contains("aggregate (rua=)"));
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 [package]
 name = "mail-edge-xray"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Passive DNS/SPF lookup graph, email authentication, and HTTP security & cache auditor"

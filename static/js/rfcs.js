@@ -16,6 +16,7 @@ export const RFC_BY_ISSUE_CODE = {
   MISSING_MX_PROVIDER_IN_SPF: { label: "RFC 7208 §5.2", url: "https://datatracker.ietf.org/doc/html/rfc7208#section-5.2" },
   PTR_DEPRECATED: { label: "RFC 7208 §5.5", url: "https://datatracker.ietf.org/doc/html/rfc7208#section-5.5" },
   REDIRECT_IGNORED_WITH_ALL: { label: "RFC 7208 §6.1", url: "https://datatracker.ietf.org/doc/html/rfc7208#section-6.1" },
+  UNKNOWN_MECHANISM: { label: "RFC 7208 §4.6.1", url: "https://datatracker.ietf.org/doc/html/rfc7208#section-4.6.1" },
 
   // Null MX / Non-sending domains (RFC 7505)
   PARKED_NO_SPF: { label: "RFC 7505", url: "https://datatracker.ietf.org/doc/html/rfc7505" },

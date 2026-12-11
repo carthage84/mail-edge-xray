@@ -241,8 +241,10 @@ function renderOriginAndFindingsCard(report, container) {
   }
 
   const allIssues = [
+    ...(report.dns.issues || []),
     ...(report.dns.spf.issues || []),
     ...(report.dns.dmarc.issues || []),
+    ...(report.dns.dkim?.issues || []),
     ...(report.dns.caa?.issues || []),
     ...(report.dns.mtaSts?.issues || []),
     ...(report.http.issues || []),
@@ -373,8 +375,10 @@ export function buildMarkdownSummary(report) {
   }
 
   const allIssues = [
+    ...(report.dns.issues || []),
     ...(report.dns.spf.issues || []),
     ...(report.dns.dmarc.issues || []),
+    ...(report.dns.dkim?.issues || []),
     ...(report.dns.caa?.issues || []),
     ...(report.dns.mtaSts?.issues || []),
     ...(report.http.issues || []),

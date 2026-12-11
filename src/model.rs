@@ -68,6 +68,8 @@ pub struct DnsReport {
     pub dkim: DkimReport,
     pub caa: CaaReport,
     pub mta_sts: MtaStsReport,
+    #[serde(default)]
+    pub issues: Vec<Issue>,
 }
 
 /// CAA (Certificate Authority Authorization) audit report.
@@ -152,6 +154,8 @@ pub struct DmarcReport {
 pub struct DkimReport {
     pub note: String,
     pub probed: Vec<DkimProbeResult>,
+    #[serde(default)]
+    pub issues: Vec<Issue>,
 }
 
 /// Result of probing a single DKIM selector.
@@ -308,6 +312,7 @@ mod tests {
                         record_type: Some("TXT".to_owned()),
                         target: None,
                     }],
+                    issues: vec![],
                 },
                 caa: CaaReport {
                     found: true,
@@ -322,6 +327,7 @@ mod tests {
                     tls_rpt_raw: Some("v=TLSRPTv1; rua=mailto:tlsrpt@example.com".to_owned()),
                     issues: vec![],
                 },
+                issues: vec![],
             },
             http: HttpReport {
                 redirect_chain: vec![RedirectHop {

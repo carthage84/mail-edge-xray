@@ -114,9 +114,11 @@ export const DEMO_FIXTURES = {
           { selector: "google", found: true, type: "TXT", target: null },
           { selector: "default", found: false, type: null, target: null },
         ],
+        issues: [],
       },
       caa: { found: true, records: ['0 issue "letsencrypt.org"'], issues: [] },
       mtaSts: { found: false, id: null, raw: null, tlsRptFound: false, tlsRptRaw: null, issues: [] },
+      issues: [],
     },
     http: {
       redirectChain: [
@@ -231,9 +233,11 @@ export const DEMO_FIXTURES = {
           { selector: "google", found: true, type: "TXT", target: null },
           { selector: "s1", found: true, type: "CNAME", target: "s1.domainkey.u1234.wl.sendgrid.net" },
         ],
+        issues: [],
       },
       caa: { found: true, records: ['0 issue "letsencrypt.org"'], issues: [] },
       mtaSts: { found: true, id: "20261210", raw: "v=STSv1; id=20261210", tlsRptFound: true, tlsRptRaw: "v=TLSRPTv1; rua=mailto:tls@overloaded-saas.test", issues: [] },
+      issues: [],
     },
     http: {
       redirectChain: [
@@ -322,9 +326,11 @@ export const DEMO_FIXTURES = {
       dkim: {
         note: "DKIM selectors cannot be enumerated publicly via DNS — probed standard selectors for detected providers.",
         probed: [{ selector: "google", found: false, type: null, target: null }],
+        issues: [],
       },
       caa: { found: false, records: [], issues: [{ code: "NO_CAA_RECORD", severity: "info", message: "No CAA record found." }] },
       mtaSts: { found: false, id: null, raw: null, tlsRptFound: false, tlsRptRaw: null, issues: [] },
+      issues: [],
     },
     http: {
       redirectChain: [{ url: "http://agency-studio.test/", status: 200, location: null }],

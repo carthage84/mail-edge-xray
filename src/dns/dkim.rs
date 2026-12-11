@@ -10,13 +10,6 @@ use crate::model::{DkimProbeResult, DkimReport, Issue, Severity};
 /// Honest disclosure shown in the UI: DKIM selectors cannot be enumerated publicly via DNS.
 pub const DKIM_HONEST_NOTE: &str = "DKIM selectors cannot be enumerated publicly via DNS — probed standard selectors for detected providers.";
 
-/// Combined DKIM report and any provider-specific issues.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DkimAnalysis {
-    pub report: DkimReport,
-    pub issues: Vec<Issue>,
-}
-
 /// Returns the ordered list of standard DKIM selectors to probe for `provider`.
 pub fn selectors_for_provider(provider: &str) -> Vec<&'static str> {
     match provider {
@@ -107,14 +100,12 @@ pub async fn probe_dkim<D: DnsLookup + ?Sized>(
     detected_provider: &str,
     has_active_mx: bool,
     spf_domains: &[String],
-) -> DkimAnalysis {
+) -> DkimReport {
     if !has_active_mx {
-        return DkimAnalysis {
-            report: DkimReport {
-                note: "Skipped DKIM selector probing because domain has no active MX records."
-                    .to_owned(),
-                probed: Vec::new(),
-            },
+        return DkimReport {
+            note: "Skipped DKIM selector probing because domain has no active MX records."
+                .to_owned(),
+            probed: Vec::new(),
             issues: Vec::new(),
         };
     }
@@ -181,8 +172,9 @@ pub async fn probe_dkim<D: DnsLookup + ?Sized>(
         }
     }
 
-    DkimAnalysis {
-        report: DkimReport { note, probed },
+    DkimReport {
+        note,
+        probed,
         issues,
     }
 }
@@ -220,7 +212,6 @@ mod tests {
         let res = probe_dkim(&dns, "example.com", "Microsoft 365", true, &[]).await;
         assert!(res.issues.is_empty());
         let s1 = res
-            .report
             .probed
             .iter()
             .find(|r| r.selector == "selector1")
@@ -253,7 +244,6 @@ mod tests {
         let res_found = probe_dkim(&dns_found, "example.com", "Google Workspace", true, &[]).await;
         assert!(res_found.issues.is_empty());
         let g = res_found
-            .report
             .probed
             .iter()
             .find(|r| r.selector == "google")
@@ -266,7 +256,7 @@ mod tests {
         let res_custom =
             probe_dkim(&dns_custom, "example.com", "Google Workspace", true, &[]).await;
         assert!(res_custom.issues.is_empty());
-        assert!(res_custom.report.note.contains("custom selector prefixes"));
+        assert!(res_custom.note.contains("custom selector prefixes"));
     }
 
     #[tokio::test]
@@ -276,12 +266,7 @@ mod tests {
             vec!["some random txt verification string"],
         );
         let res = probe_dkim(&dns, "example.com", "Self-hosted / Other", true, &[]).await;
-        let def = res
-            .report
-            .probed
-            .iter()
-            .find(|r| r.selector == "default")
-            .unwrap();
+        let def = res.probed.iter().find(|r| r.selector == "default").unwrap();
         assert!(!def.found);
         assert!(def.record_type.is_none());
     }
@@ -291,7 +276,7 @@ mod tests {
         let dns = MockDns::new();
         let res = probe_dkim(&dns, "parked.test", "None (No MX)", false, &[]).await;
         assert_eq!(dns.query_count(), 0);
-        assert!(res.report.probed.is_empty());
+        assert!(res.probed.is_empty());
         assert!(res.issues.is_empty());
     }
 
@@ -352,12 +337,7 @@ mod tests {
         let spf_domains = vec!["example.com".to_owned(), "1234.hubspotemail.net".to_owned()];
 
         let res = probe_dkim(&dns, "example.com", "Google Workspace", true, &spf_domains).await;
-        let hs1 = res
-            .report
-            .probed
-            .iter()
-            .find(|r| r.selector == "hs1")
-            .unwrap();
+        let hs1 = res.probed.iter().find(|r| r.selector == "hs1").unwrap();
         assert!(hs1.found);
         assert_eq!(hs1.record_type.as_deref(), Some("CNAME"));
     }
@@ -371,12 +351,7 @@ mod tests {
 
         let res = probe_dkim(&dns, "example.com", "Self-hosted / Other", true, &[]).await;
         for selector in ["s1", "s2"] {
-            let item = res
-                .report
-                .probed
-                .iter()
-                .find(|r| r.selector == selector)
-                .unwrap();
+            let item = res.probed.iter().find(|r| r.selector == selector).unwrap();
             assert!(!item.found, "{selector} should not be marked found");
             assert!(item.record_type.is_none());
         }

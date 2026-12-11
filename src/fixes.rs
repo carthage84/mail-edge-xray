@@ -10,10 +10,11 @@ pub fn calculate_score(dns: &DnsReport, http: &HttpReport, extra_issues: &[Issue
     let mut warnings = 0usize;
 
     let all_issues = dns
-        .spf
         .issues
         .iter()
+        .chain(dns.spf.issues.iter())
         .chain(dns.dmarc.issues.iter())
+        .chain(dns.dkim.issues.iter())
         .chain(dns.caa.issues.iter())
         .chain(dns.mta_sts.issues.iter())
         .chain(http.issues.iter())
@@ -160,6 +161,22 @@ pub fn generate_fixes(
             snippet: format!(
                 "; Combine all mechanisms into ONE TXT record at {domain} (RFC 7208 allows at most one v=spf1 record)."
             ),
+        });
+    }
+
+    if codes.contains("UNKNOWN_MECHANISM")
+        && let Some(raw) = &dns.spf.raw
+    {
+        let snippet = repair_unknown_spf_mechanisms(raw).unwrap_or_else(|| {
+            format!(
+                "; Remove or correct unrecognized SPF token(s) in:\n; {raw}\n; Valid RFC 7208 tokens: ip4:, ip6:, include:, a, mx, exists:, redirect=, all."
+            )
+        });
+        fixes.push(Fix {
+            category: "spf".to_owned(),
+            severity: Severity::Error,
+            title: "Fix invalid SPF mechanism syntax (PermError)".to_owned(),
+            snippet,
         });
     }
 
@@ -376,16 +393,71 @@ fn collect_issue_codes<'a>(
     http: &'a HttpReport,
     extra: &'a [Issue],
 ) -> HashSet<&'a str> {
-    dns.spf
-        .issues
+    dns.issues
         .iter()
+        .chain(dns.spf.issues.iter())
         .chain(dns.dmarc.issues.iter())
+        .chain(dns.dkim.issues.iter())
         .chain(dns.caa.issues.iter())
         .chain(dns.mta_sts.issues.iter())
         .chain(http.issues.iter())
         .chain(extra.iter())
         .map(|i| i.code.as_str())
         .collect()
+}
+
+fn repair_unknown_spf_mechanisms(raw: &str) -> Option<String> {
+    let mut cleaned_tokens = Vec::new();
+    let mut changed = false;
+
+    for (idx, token) in raw.split_whitespace().enumerate() {
+        if idx == 0 && token.eq_ignore_ascii_case("v=spf1") {
+            continue;
+        }
+        let cleaned = token.trim_end_matches([',', ';']);
+        if cleaned != token {
+            changed = true;
+        }
+        if !is_valid_spf_token(cleaned) {
+            return None;
+        }
+        cleaned_tokens.push(cleaned.to_owned());
+    }
+
+    if !changed {
+        return None;
+    }
+
+    let candidate = if cleaned_tokens.is_empty() {
+        "v=spf1 ~all".to_owned()
+    } else {
+        format!("v=spf1 {}", cleaned_tokens.join(" "))
+    };
+    Some(repair_dead_after_all(&candidate))
+}
+
+fn is_valid_spf_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("redirect=") || lower.starts_with("exp=") {
+        return true;
+    }
+    let body = lower.trim_start_matches(['+', '-', '~', '?']);
+    body == "all"
+        || body == "a"
+        || body.starts_with("a:")
+        || body.starts_with("a/")
+        || body == "mx"
+        || body.starts_with("mx:")
+        || body.starts_with("mx/")
+        || body == "ptr"
+        || body.starts_with("ptr:")
+        || body.starts_with("ip4:")
+        || body.starts_with("ip6:")
+        || body.starts_with("include:")
+        || body.starts_with("exists:")
 }
 
 fn repair_dead_after_all(raw: &str) -> String {
@@ -490,6 +562,7 @@ mod tests {
                     record_type: Some("TXT".to_owned()),
                     target: None,
                 }],
+                issues: vec![],
             },
             caa: CaaReport {
                 found: true,
@@ -504,6 +577,7 @@ mod tests {
                 tls_rpt_raw: None,
                 issues: vec![],
             },
+            issues: vec![],
         }
     }
 
@@ -666,5 +740,42 @@ mod tests {
         let fixes = generate_fixes("example.com", &dns, &clean_http(), &[]);
         let spf_fix = fixes.iter().find(|f| f.category == "spf").unwrap();
         assert!(spf_fix.snippet.contains("heavy.test (5 lookups)"));
+    }
+
+    #[test]
+    fn repairs_unknown_spf_mechanism_typo_and_provides_fallback() {
+        let mut dns = clean_dns();
+        dns.spf.raw = Some(
+            "v=spf1 include:_spf.google.com -all, include:customer-spf.webshipper.com".to_owned(),
+        );
+        dns.spf.issues.push(Issue {
+            code: "UNKNOWN_MECHANISM".to_owned(),
+            severity: Severity::Error,
+            message: "permerror".to_owned(),
+        });
+
+        let fixes = generate_fixes("example.com", &dns, &clean_http(), &[]);
+        let spf_fix = fixes.iter().find(|f| f.category == "spf").unwrap();
+        assert_eq!(spf_fix.severity, Severity::Error);
+        assert_eq!(
+            spf_fix.snippet,
+            "v=spf1 include:_spf.google.com include:customer-spf.webshipper.com -all"
+        );
+
+        let mut dns_unknown = clean_dns();
+        dns_unknown.spf.raw = Some("v=spf1 bogus_mech ~all".to_owned());
+        dns_unknown.spf.issues.push(Issue {
+            code: "UNKNOWN_MECHANISM".to_owned(),
+            severity: Severity::Error,
+            message: "permerror".to_owned(),
+        });
+        let fallback_fixes = generate_fixes("example.com", &dns_unknown, &clean_http(), &[]);
+        let fallback = fallback_fixes.iter().find(|f| f.category == "spf").unwrap();
+        assert!(
+            fallback
+                .snippet
+                .contains("Remove or correct unrecognized SPF token(s)")
+        );
+        assert!(fallback.snippet.contains("bogus_mech"));
     }
 }

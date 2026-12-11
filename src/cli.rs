@@ -74,7 +74,7 @@ pub fn parse_batch_domains(content: &str) -> Vec<String> {
     let mut domains = Vec::new();
 
     for line in content.lines() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -210,10 +210,11 @@ pub fn format_markdown(report: &ScanReport) -> String {
 
     let all_issues: Vec<_> = report
         .dns
-        .spf
         .issues
         .iter()
+        .chain(report.dns.spf.issues.iter())
         .chain(report.dns.dmarc.issues.iter())
+        .chain(report.dns.dkim.issues.iter())
         .chain(report.dns.caa.issues.iter())
         .chain(report.dns.mta_sts.issues.iter())
         .chain(report.http.issues.iter())
@@ -370,6 +371,7 @@ mod tests {
                 dkim: DkimReport {
                     note: String::new(),
                     probed: vec![],
+                    issues: vec![],
                 },
                 caa: CaaReport {
                     found: false,
@@ -384,6 +386,7 @@ mod tests {
                     tls_rpt_raw: None,
                     issues: vec![],
                 },
+                issues: vec![],
             },
             http: HttpReport {
                 redirect_chain: vec![],
@@ -439,8 +442,27 @@ mod tests {
     }
 
     #[test]
+    fn parse_batch_domains_strips_utf8_bom() {
+        let input = "\u{feff}# Target list\r\nExample.COM\r\n\u{feff}badtrip.software\r\n";
+        assert_eq!(
+            parse_batch_domains(input),
+            vec!["example.com".to_owned(), "badtrip.software".to_owned()]
+        );
+    }
+
+    #[test]
     fn formats_summary_and_markdown() {
-        let report = sample_report();
+        let mut report = sample_report();
+        report.dns.issues.push(crate::model::Issue {
+            code: "MX_LOOKUP_FAILED".to_owned(),
+            severity: Severity::Warn,
+            message: "MX lookup timed out.".to_owned(),
+        });
+        report.dns.dkim.issues.push(crate::model::Issue {
+            code: "M365_MISSING_DKIM".to_owned(),
+            severity: Severity::Warn,
+            message: "Microsoft 365 standard DKIM selectors missing.".to_owned(),
+        });
         let line = format_summary_line(&report);
         assert!(line.contains("example.com"));
         assert!(line.contains("[B]"));
@@ -451,5 +473,7 @@ mod tests {
         let md = format_markdown(&report);
         assert!(md.contains("# Mail & Edge X-Ray: `example.com` (Grade B)"));
         assert!(md.contains("Google Workspace"));
+        assert!(md.contains("MX_LOOKUP_FAILED"));
+        assert!(md.contains("M365_MISSING_DKIM"));
     }
 }

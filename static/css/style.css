@@ -611,7 +611,9 @@
     background: var(--surface-elevated);
     border: 1px solid var(--border-strong);
     color: var(--text);
-    overflow-wrap: anywhere;
+    max-width: 100%;
+    overflow-wrap: break-word;
+    word-break: normal;
   }
 
   .pill, .badge {

@@ -10,10 +10,11 @@ pub fn calculate_score(dns: &DnsReport, http: &HttpReport, extra_issues: &[Issue
     let mut warnings = 0usize;
 
     let all_issues = dns
-        .spf
         .issues
         .iter()
+        .chain(dns.spf.issues.iter())
         .chain(dns.dmarc.issues.iter())
+        .chain(dns.dkim.issues.iter())
         .chain(dns.caa.issues.iter())
         .chain(dns.mta_sts.issues.iter())
         .chain(http.issues.iter())
@@ -101,7 +102,12 @@ fn count_passed_checks(dns: &DnsReport, http: &HttpReport) -> usize {
 
     // 8-12. Core 5 security headers
     let h = &http.security_headers;
-    if h.hsts.present && !http.issues.iter().any(|i| i.code == "WEAK_HSTS_MAX_AGE") {
+    if h.hsts.present
+        && !http
+            .issues
+            .iter()
+            .any(|i| i.code == "WEAK_HSTS_MAX_AGE" && i.severity != Severity::Info)
+    {
         passed += 1;
     }
     if h.nosniff.present && !http.issues.iter().any(|i| i.code == "MISSING_NOSNIFF") {
@@ -160,6 +166,22 @@ pub fn generate_fixes(
             snippet: format!(
                 "; Combine all mechanisms into ONE TXT record at {domain} (RFC 7208 allows at most one v=spf1 record)."
             ),
+        });
+    }
+
+    if codes.contains("UNKNOWN_MECHANISM")
+        && let Some(raw) = &dns.spf.raw
+    {
+        let snippet = repair_unknown_spf_mechanisms(raw).unwrap_or_else(|| {
+            format!(
+                "; Remove or correct unrecognized SPF token(s) in:\n; {raw}\n; Valid RFC 7208 tokens: ip4:, ip6:, include:, a, mx, exists:, redirect=, all."
+            )
+        });
+        fixes.push(Fix {
+            category: "spf".to_owned(),
+            severity: Severity::Error,
+            title: "Fix invalid SPF mechanism syntax (PermError)".to_owned(),
+            snippet,
         });
     }
 
@@ -284,73 +306,128 @@ pub fn generate_fixes(
     }
 
     // --- HTTP fixes ---
-    let mut header_lines = Vec::new();
-    if codes.contains("MISSING_HSTS") || codes.contains("WEAK_HSTS_MAX_AGE") {
-        header_lines
-            .push("add_header Strict-Transport-Security \"max-age=31536000\" always;".to_owned());
-    }
-    if codes.contains("MISSING_NOSNIFF") {
-        header_lines.push("add_header X-Content-Type-Options \"nosniff\" always;".to_owned());
-    }
-    if codes.contains("MISSING_FRAME_PROTECTION") {
-        header_lines.push("add_header X-Frame-Options \"SAMEORIGIN\" always;".to_owned());
-    }
-    if codes.contains("MISSING_REFERRER_POLICY") {
-        header_lines.push(
-            "add_header Referrer-Policy \"strict-origin-when-cross-origin\" always;".to_owned(),
-        );
-    }
-    if codes.contains("MISSING_PERMISSIONS_POLICY") {
-        header_lines.push(
-            "add_header Permissions-Policy \"camera=(), microphone=(), geolocation=()\" always;"
-                .to_owned(),
-        );
-    }
-    if !header_lines.is_empty() {
-        fixes.push(Fix {
-            category: "http".to_owned(),
-            severity: Severity::Warn,
-            title: "Add missing HTTP security headers (nginx)".to_owned(),
-            snippet: header_lines.join("\n"),
-        });
-    }
+    let is_shopify = http
+        .cache
+        .detected_cdn
+        .as_deref()
+        .is_some_and(|c| c.starts_with("Shopify"));
+    let is_vercel = http.cache.detected_cdn.as_deref() == Some("Vercel");
 
-    if codes.contains("SERVER_VERSION_LEAK") || codes.contains("X_POWERED_BY_LEAK") {
-        let mut lines = Vec::new();
-        if codes.contains("SERVER_VERSION_LEAK") {
-            lines.push("server_tokens off;");
-        }
-        if codes.contains("X_POWERED_BY_LEAK") {
-            lines.push("fastcgi_hide_header X-Powered-By; # or proxy_hide_header X-Powered-By;");
-        }
-        fixes.push(Fix {
-            category: "http".to_owned(),
-            severity: Severity::Warn,
-            title: "Suppress server & runtime version banners".to_owned(),
-            snippet: lines.join("\n"),
-        });
-    }
-
-    if codes.contains("NO_HTTPS_REDIRECT")
-        || codes.contains("TEMPORARY_HTTPS_REDIRECT")
-        || codes.contains("DOUBLE_REDIRECT_HOP")
-        || codes.contains("DUPLICATE_WWW_APEX")
+    let mut missing_headers: Vec<(&str, &str)> = Vec::new();
+    if has_actionable_http_issue(http, "MISSING_HSTS")
+        || has_actionable_http_issue(http, "WEAK_HSTS_MAX_AGE")
     {
-        fixes.push(Fix {
-            category: "http".to_owned(),
-            severity: if codes.contains("NO_HTTPS_REDIRECT") {
-                Severity::Error
-            } else {
-                Severity::Warn
-            },
-            title: "Enforce single-hop canonical 301 HTTPS redirect".to_owned(),
-            snippet: format!(
-                "server {{\n    listen 80;\n    server_name {domain} www.{domain};\n    return 301 https://{domain}$request_uri;\n}}"
-            ),
-        });
+        missing_headers.push(("Strict-Transport-Security", "max-age=31536000"));
+    }
+    if has_actionable_http_issue(http, "MISSING_NOSNIFF") {
+        missing_headers.push(("X-Content-Type-Options", "nosniff"));
+    }
+    if has_actionable_http_issue(http, "MISSING_FRAME_PROTECTION") {
+        missing_headers.push(("X-Frame-Options", "SAMEORIGIN"));
+    }
+    if has_actionable_http_issue(http, "MISSING_REFERRER_POLICY") {
+        missing_headers.push(("Referrer-Policy", "strict-origin-when-cross-origin"));
+    }
+    if has_actionable_http_issue(http, "MISSING_PERMISSIONS_POLICY") {
+        missing_headers.push((
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=()",
+        ));
     }
 
-    if codes.contains("COOKIE_MISSING_SECURE") {
+    if !missing_headers.is_empty() && !is_shopify {
+        if is_vercel {
+            let entries: Vec<String> = missing_headers
+                .iter()
+                .map(|(k, v)| format!("        {{ \"key\": \"{k}\", \"value\": \"{v}\" }}"))
+                .collect();
+            let snippet = format!(
+                "{{\n  \"headers\": [\n    {{\n      \"source\": \"/(.*)\",\n      \"headers\": [\n{}\n      ]\n    }}\n  ]\n}}",
+                entries.join(",\n")
+            );
+            fixes.push(Fix {
+                category: "http".to_owned(),
+                severity: Severity::Warn,
+                title: "Add missing HTTP security headers (vercel.json)".to_owned(),
+                snippet,
+            });
+        } else {
+            let header_lines: Vec<String> = missing_headers
+                .iter()
+                .map(|(k, v)| format!("add_header {k} \"{v}\" always;"))
+                .collect();
+            fixes.push(Fix {
+                category: "http".to_owned(),
+                severity: Severity::Warn,
+                title: "Add missing HTTP security headers (nginx)".to_owned(),
+                snippet: header_lines.join("\n"),
+            });
+        }
+    }
+
+    if !is_shopify && (codes.contains("SERVER_VERSION_LEAK") || codes.contains("X_POWERED_BY_LEAK"))
+    {
+        if is_vercel {
+            if codes.contains("X_POWERED_BY_LEAK") {
+                fixes.push(Fix {
+                    category: "http".to_owned(),
+                    severity: Severity::Warn,
+                    title: "Suppress X-Powered-By header (Next.js / Vercel)".to_owned(),
+                    snippet: "// next.config.js\nmodule.exports = { poweredByHeader: false };"
+                        .to_owned(),
+                });
+            }
+        } else {
+            let mut lines = Vec::new();
+            if codes.contains("SERVER_VERSION_LEAK") {
+                lines.push("server_tokens off;");
+            }
+            if codes.contains("X_POWERED_BY_LEAK") {
+                lines
+                    .push("fastcgi_hide_header X-Powered-By; # or proxy_hide_header X-Powered-By;");
+            }
+            fixes.push(Fix {
+                category: "http".to_owned(),
+                severity: Severity::Warn,
+                title: "Suppress server & runtime version banners".to_owned(),
+                snippet: lines.join("\n"),
+            });
+        }
+    }
+
+    if !is_shopify
+        && (codes.contains("NO_HTTPS_REDIRECT")
+            || codes.contains("TEMPORARY_HTTPS_REDIRECT")
+            || codes.contains("DOUBLE_REDIRECT_HOP")
+            || codes.contains("DUPLICATE_WWW_APEX"))
+    {
+        let severity = if codes.contains("NO_HTTPS_REDIRECT") {
+            Severity::Error
+        } else {
+            Severity::Warn
+        };
+        if is_vercel {
+            fixes.push(Fix {
+                category: "http".to_owned(),
+                severity,
+                title: "Enforce single-hop canonical 308 HTTPS redirect (Vercel)".to_owned(),
+                snippet: format!(
+                    "// Vercel Project Settings -> Domains: set {domain} as primary and redirect www.{domain} with 308."
+                ),
+            });
+        } else {
+            fixes.push(Fix {
+                category: "http".to_owned(),
+                severity,
+                title: "Enforce single-hop canonical 301 HTTPS redirect".to_owned(),
+                snippet: format!(
+                    "server {{\n    listen 80;\n    server_name {domain} www.{domain};\n    return 301 https://{domain}$request_uri;\n}}"
+                ),
+            });
+        }
+    }
+
+    if has_actionable_http_issue(http, "COOKIE_MISSING_SECURE") && !is_shopify {
         fixes.push(Fix {
             category: "http".to_owned(),
             severity: Severity::Warn,
@@ -371,21 +448,82 @@ pub fn generate_fixes(
     fixes
 }
 
+fn has_actionable_http_issue(http: &HttpReport, code: &str) -> bool {
+    http.issues
+        .iter()
+        .any(|i| i.code == code && matches!(i.severity, Severity::Error | Severity::Warn))
+}
+
 fn collect_issue_codes<'a>(
     dns: &'a DnsReport,
     http: &'a HttpReport,
     extra: &'a [Issue],
 ) -> HashSet<&'a str> {
-    dns.spf
-        .issues
+    dns.issues
         .iter()
+        .chain(dns.spf.issues.iter())
         .chain(dns.dmarc.issues.iter())
+        .chain(dns.dkim.issues.iter())
         .chain(dns.caa.issues.iter())
         .chain(dns.mta_sts.issues.iter())
         .chain(http.issues.iter())
         .chain(extra.iter())
         .map(|i| i.code.as_str())
         .collect()
+}
+
+fn repair_unknown_spf_mechanisms(raw: &str) -> Option<String> {
+    let mut cleaned_tokens = Vec::new();
+    let mut changed = false;
+
+    for (idx, token) in raw.split_whitespace().enumerate() {
+        if idx == 0 && token.eq_ignore_ascii_case("v=spf1") {
+            continue;
+        }
+        let cleaned = token.trim_end_matches([',', ';']);
+        if cleaned != token {
+            changed = true;
+        }
+        if !is_valid_spf_token(cleaned) {
+            return None;
+        }
+        cleaned_tokens.push(cleaned.to_owned());
+    }
+
+    if !changed {
+        return None;
+    }
+
+    let candidate = if cleaned_tokens.is_empty() {
+        "v=spf1 ~all".to_owned()
+    } else {
+        format!("v=spf1 {}", cleaned_tokens.join(" "))
+    };
+    Some(repair_dead_after_all(&candidate))
+}
+
+fn is_valid_spf_token(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("redirect=") || lower.starts_with("exp=") {
+        return true;
+    }
+    let body = lower.trim_start_matches(['+', '-', '~', '?']);
+    body == "all"
+        || body == "a"
+        || body.starts_with("a:")
+        || body.starts_with("a/")
+        || body == "mx"
+        || body.starts_with("mx:")
+        || body.starts_with("mx/")
+        || body == "ptr"
+        || body.starts_with("ptr:")
+        || body.starts_with("ip4:")
+        || body.starts_with("ip6:")
+        || body.starts_with("include:")
+        || body.starts_with("exists:")
 }
 
 fn repair_dead_after_all(raw: &str) -> String {
@@ -490,6 +628,7 @@ mod tests {
                     record_type: Some("TXT".to_owned()),
                     target: None,
                 }],
+                issues: vec![],
             },
             caa: CaaReport {
                 found: true,
@@ -504,6 +643,7 @@ mod tests {
                 tls_rpt_raw: None,
                 issues: vec![],
             },
+            issues: vec![],
         }
     }
 
@@ -666,5 +806,81 @@ mod tests {
         let fixes = generate_fixes("example.com", &dns, &clean_http(), &[]);
         let spf_fix = fixes.iter().find(|f| f.category == "spf").unwrap();
         assert!(spf_fix.snippet.contains("heavy.test (5 lookups)"));
+    }
+
+    #[test]
+    fn repairs_unknown_spf_mechanism_typo_and_provides_fallback() {
+        let mut dns = clean_dns();
+        dns.spf.raw = Some(
+            "v=spf1 include:_spf.google.com -all, include:customer-spf.webshipper.com".to_owned(),
+        );
+        dns.spf.issues.push(Issue {
+            code: "UNKNOWN_MECHANISM".to_owned(),
+            severity: Severity::Error,
+            message: "permerror".to_owned(),
+        });
+
+        let fixes = generate_fixes("example.com", &dns, &clean_http(), &[]);
+        let spf_fix = fixes.iter().find(|f| f.category == "spf").unwrap();
+        assert_eq!(spf_fix.severity, Severity::Error);
+        assert_eq!(
+            spf_fix.snippet,
+            "v=spf1 include:_spf.google.com include:customer-spf.webshipper.com -all"
+        );
+
+        let mut dns_unknown = clean_dns();
+        dns_unknown.spf.raw = Some("v=spf1 bogus_mech ~all".to_owned());
+        dns_unknown.spf.issues.push(Issue {
+            code: "UNKNOWN_MECHANISM".to_owned(),
+            severity: Severity::Error,
+            message: "permerror".to_owned(),
+        });
+        let fallback_fixes = generate_fixes("example.com", &dns_unknown, &clean_http(), &[]);
+        let fallback = fallback_fixes.iter().find(|f| f.category == "spf").unwrap();
+        assert!(
+            fallback
+                .snippet
+                .contains("Remove or correct unrecognized SPF token(s)")
+        );
+        assert!(fallback.snippet.contains("bogus_mech"));
+    }
+
+    #[test]
+    fn shopify_platform_emits_no_nginx_or_cookie_snippets() {
+        let dns = clean_dns();
+        let mut http = clean_http();
+        http.cache.detected_cdn = Some("Shopify (Cloudflare)".to_owned());
+        http.issues.push(Issue {
+            code: "WEAK_HSTS_MAX_AGE".to_owned(),
+            severity: Severity::Info,
+            message: "managed by Shopify".to_owned(),
+        });
+        http.issues.push(Issue {
+            code: "COOKIE_MISSING_SECURE".to_owned(),
+            severity: Severity::Info,
+            message: "managed by Shopify".to_owned(),
+        });
+
+        let fixes = generate_fixes("shop.example.com", &dns, &http, &[]);
+        assert!(!fixes.iter().any(|f| f.category == "http"));
+    }
+
+    #[test]
+    fn vercel_platform_emits_vercel_json_headers_snippet() {
+        let dns = clean_dns();
+        let mut http = clean_http();
+        http.cache.detected_cdn = Some("Vercel".to_owned());
+        http.security_headers.permissions_policy.present = false;
+        http.issues.push(Issue {
+            code: "MISSING_PERMISSIONS_POLICY".to_owned(),
+            severity: Severity::Warn,
+            message: "missing".to_owned(),
+        });
+
+        let fixes = generate_fixes("app.example.com", &dns, &http, &[]);
+        let http_fix = fixes.iter().find(|f| f.category == "http").unwrap();
+        assert!(http_fix.title.contains("vercel.json"));
+        assert!(http_fix.snippet.contains("\"Permissions-Policy\""));
+        assert!(!http_fix.snippet.contains("add_header"));
     }
 }

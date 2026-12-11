@@ -161,6 +161,7 @@ mod tests {
                 dkim: DkimReport {
                     note: String::new(),
                     probed: vec![],
+                    issues: vec![],
                 },
                 caa: CaaReport {
                     found: false,
@@ -175,6 +176,7 @@ mod tests {
                     tls_rpt_raw: None,
                     issues: vec![],
                 },
+                issues: vec![],
             },
             http: HttpReport {
                 redirect_chain: vec![],

@@ -111,7 +111,7 @@ impl<D: DnsLookup> Scanner<D> {
 
         // Wave 3: Context-aware DKIM probe + SSRF-safe HTTP/TLS probe in parallel.
         let spf_domains = collect_spf_domains(&spf_report);
-        let (dkim_analysis, http_report) = tokio::join!(
+        let (dkim_report, http_report) = tokio::join!(
             probe_dkim(
                 dns,
                 &domain,
@@ -122,9 +122,9 @@ impl<D: DnsLookup> Scanner<D> {
             probe_http(dns, &domain, &self.config, &spf_report),
         );
 
-        let mut extra_issues = dkim_analysis.issues;
+        let mut dns_issues = Vec::new();
         if let Some(mx_err) = mx_analysis.lookup_error {
-            extra_issues.push(Issue {
+            dns_issues.push(Issue {
                 code: "MX_LOOKUP_FAILED".to_owned(),
                 severity: Severity::Warn,
                 message: format!("Failed to query MX records for {domain}: {mx_err}"),
@@ -136,13 +136,14 @@ impl<D: DnsLookup> Scanner<D> {
             detected_mail_provider: mx_analysis.detected_provider,
             spf: spf_report,
             dmarc: dmarc_report,
-            dkim: dkim_analysis.report,
+            dkim: dkim_report,
             caa: caa_report,
             mta_sts: mta_sts_report,
+            issues: dns_issues,
         };
 
-        let score = calculate_score(&dns_report, &http_report, &extra_issues);
-        let fixes = generate_fixes(&domain, &dns_report, &http_report, &extra_issues);
+        let score = calculate_score(&dns_report, &http_report, &[]);
+        let fixes = generate_fixes(&domain, &dns_report, &http_report, &[]);
 
         ScanReport {
             domain,
@@ -211,5 +212,65 @@ mod tests {
         let err = scanner.scan("http://127.0.0.1/").await.unwrap_err();
         assert!(matches!(err, ScanError::InvalidDomain(_)));
         assert_eq!(dns.query_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn scanner_persists_dkim_and_mx_issues_in_report() {
+        let m365_dns = Arc::new(
+            MockDns::new()
+                .with_mx(
+                    "m365-test.com",
+                    vec![MxRecord {
+                        priority: 0,
+                        host: "m365-example.mail.protection.outlook.com".to_owned(),
+                    }],
+                )
+                .with_txt(
+                    "m365-test.com",
+                    vec!["v=spf1 include:spf.protection.outlook.com -all"],
+                )
+                .with_txt("spf.protection.outlook.com", vec!["v=spf1 ~all"])
+                .with_txt(
+                    "_dmarc.m365-test.com",
+                    vec!["v=DMARC1; p=reject; rua=mailto:dmarc@m365-test.com"],
+                )
+                .with_caa("m365-test.com", vec!["0 issue \"letsencrypt.org\""])
+                .with_ips_err("m365-test.com", DnsError::NoData),
+        );
+
+        let m365_scanner = Scanner::new(m365_dns, AppConfig::default());
+        let report = m365_scanner.scan("m365-test.com").await.expect("m365 scan");
+        assert!(
+            report
+                .dns
+                .dkim
+                .issues
+                .iter()
+                .any(|i| i.code == "M365_MISSING_DKIM" && i.severity == Severity::Warn)
+        );
+        assert!(report.fixes.iter().any(|f| f.category == "dkim"));
+        assert!(report.score.warnings >= 1);
+
+        let mx_err_dns = Arc::new(
+            MockDns::new()
+                .with_mx_err(
+                    "mxerr-test.com",
+                    DnsError::LookupFailed("timeout".to_owned()),
+                )
+                .with_ips_err("mxerr-test.com", DnsError::NoData),
+        );
+        let mx_err_scanner = Scanner::new(mx_err_dns, AppConfig::default());
+        let err_report = mx_err_scanner
+            .scan("mxerr-test.com")
+            .await
+            .expect("mx err scan");
+        assert!(
+            err_report
+                .dns
+                .issues
+                .iter()
+                .any(|i| i.code == "MX_LOOKUP_FAILED" && i.severity == Severity::Warn)
+        );
+        assert!(err_report.score.warnings >= 1);
     }
 }

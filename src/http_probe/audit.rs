@@ -170,14 +170,34 @@ pub fn audit_http(snapshot: &RawHttpSnapshot) -> HttpReport {
         });
     }
 
+    let is_shopify = is_shopify_platform(&snapshot.final_headers, &snapshot.resolved_domain_ips);
     let has_http_response = !snapshot.final_headers.is_empty();
-    let security_headers =
-        audit_security_headers(&snapshot.final_headers, has_http_response, &mut issues);
+    let security_headers = audit_security_headers(
+        &snapshot.final_headers,
+        has_http_response,
+        is_shopify,
+        &mut issues,
+    );
 
     let cache_control = first_header(&snapshot.final_headers, "cache-control").map(str::to_owned);
     let cf_cache_status =
         first_header(&snapshot.final_headers, "cf-cache-status").map(str::to_owned);
-    let detected_cdn = detect_cdn(&snapshot.final_headers);
+    let is_cloudflare = first_header(&snapshot.final_headers, "cf-ray").is_some()
+        || server_val
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("cloudflare"));
+    let detected_cdn = if is_shopify {
+        Some(
+            if is_cloudflare {
+                "Shopify (Cloudflare)"
+            } else {
+                "Shopify"
+            }
+            .to_owned(),
+        )
+    } else {
+        detect_cdn(&snapshot.final_headers)
+    };
     let x_cache = [
         "x-cache",
         "x-vercel-cache",
@@ -191,18 +211,24 @@ pub fn audit_http(snapshot: &RawHttpSnapshot) -> HttpReport {
         .iter()
         .any(|(name, _)| name == "set-cookie");
 
-    let is_cloudflare = detected_cdn.as_deref() == Some("Cloudflare");
-
     if is_cloudflare
         && cf_cache_status
             .as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("dynamic"))
         && sets_cookie_on_home
     {
-        issues.push(Issue {
-            code: "CF_COOKIE_BYPASSES_CACHE".to_owned(),
-            severity: Severity::Warn,
-            message: "Cloudflare cf-cache-status is DYNAMIC while home page sets Set-Cookie; session/locale cookies may bypass edge cache.".to_owned(),
+        issues.push(if is_shopify {
+            Issue {
+                code: "CF_COOKIE_BYPASSES_CACHE".to_owned(),
+                severity: Severity::Info,
+                message: "Cloudflare cf-cache-status is DYNAMIC with storefront cookies (managed by Shopify edge platform).".to_owned(),
+            }
+        } else {
+            Issue {
+                code: "CF_COOKIE_BYPASSES_CACHE".to_owned(),
+                severity: Severity::Warn,
+                message: "Cloudflare cf-cache-status is DYNAMIC while home page sets Set-Cookie; session/locale cookies may bypass edge cache.".to_owned(),
+            }
         });
     }
 
@@ -222,7 +248,7 @@ pub fn audit_http(snapshot: &RawHttpSnapshot) -> HttpReport {
             .last()
             .is_some_and(|h| h.url.starts_with("https://"));
     if is_https_response && sets_cookie_on_home {
-        audit_cookies(&snapshot.final_headers, &mut issues);
+        audit_cookies(&snapshot.final_headers, is_shopify, &mut issues);
     }
 
     audit_www_apex_consistency(snapshot, &mut issues);
@@ -350,6 +376,27 @@ fn audit_tls(tls: &TlsInfo, issues: &mut Vec<Issue>) {
     }
 }
 
+/// Returns `true` if `ip` belongs to Shopify's published edge anycast range (`23.227.38.0/24`).
+pub fn is_shopify_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 23 && v4.octets()[1] == 227 && v4.octets()[2] == 38)
+}
+
+/// Returns `true` when response headers or resolved edge IPs identify a Shopify storefront.
+pub fn is_shopify_platform(headers: &[(String, String)], resolved_ips: &[IpAddr]) -> bool {
+    first_header(headers, "x-shopid").is_some()
+        || first_header(headers, "x-shopify-stage").is_some()
+        || first_header(headers, "powered-by")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("shopify"))
+        || first_header(headers, "x-powered-by")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("shopify"))
+        || first_header(headers, "server")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("shopify"))
+        || headers
+            .iter()
+            .any(|(k, v)| k == "set-cookie" && v.to_ascii_lowercase().contains("_shopify_"))
+        || resolved_ips.iter().any(|&ip| is_shopify_ip(ip))
+}
+
 /// Identifies common CDN / edge proxy providers from response headers.
 pub fn detect_cdn(headers: &[(String, String)]) -> Option<String> {
     let server = first_header(headers, "server")
@@ -358,8 +405,20 @@ pub fn detect_cdn(headers: &[(String, String)]) -> Option<String> {
     let via = first_header(headers, "via")
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
+    let is_cf = first_header(headers, "cf-ray").is_some() || server.contains("cloudflare");
+    let is_shop = is_shopify_platform(headers, &[]);
 
-    if first_header(headers, "cf-ray").is_some() || server.contains("cloudflare") {
+    if is_shop {
+        return Some(
+            if is_cf {
+                "Shopify (Cloudflare)"
+            } else {
+                "Shopify"
+            }
+            .to_owned(),
+        );
+    }
+    if is_cf {
         return Some("Cloudflare".to_owned());
     }
     if first_header(headers, "x-vercel-id").is_some() || server.contains("vercel") {
@@ -399,7 +458,7 @@ pub fn detect_cdn(headers: &[(String, String)]) -> Option<String> {
     None
 }
 
-fn audit_cookies(headers: &[(String, String)], issues: &mut Vec<Issue>) {
+fn audit_cookies(headers: &[(String, String)], is_shopify: bool, issues: &mut Vec<Issue>) {
     let mut missing_secure = Vec::new();
     let mut missing_httponly = Vec::new();
     let mut missing_samesite = Vec::new();
@@ -430,13 +489,24 @@ fn audit_cookies(headers: &[(String, String)], issues: &mut Vec<Issue>) {
     }
 
     if !missing_secure.is_empty() {
-        issues.push(Issue {
-            code: "COOKIE_MISSING_SECURE".to_owned(),
-            severity: Severity::Warn,
-            message: format!(
-                "Set-Cookie over HTTPS is missing the Secure attribute ({}).",
-                missing_secure.join(", ")
-            ),
+        issues.push(if is_shopify {
+            Issue {
+                code: "COOKIE_MISSING_SECURE".to_owned(),
+                severity: Severity::Info,
+                message: format!(
+                    "Set-Cookie over HTTPS is missing the Secure attribute ({}) — managed by Shopify platform.",
+                    missing_secure.join(", ")
+                ),
+            }
+        } else {
+            Issue {
+                code: "COOKIE_MISSING_SECURE".to_owned(),
+                severity: Severity::Warn,
+                message: format!(
+                    "Set-Cookie over HTTPS is missing the Secure attribute ({}).",
+                    missing_secure.join(", ")
+                ),
+            }
         });
     }
     if !missing_httponly.is_empty() {
@@ -484,6 +554,7 @@ fn audit_www_apex_consistency(snapshot: &RawHttpSnapshot, issues: &mut Vec<Issue
 fn audit_security_headers(
     headers: &[(String, String)],
     has_http_response: bool,
+    is_shopify: bool,
     issues: &mut Vec<Issue>,
 ) -> SecurityHeaders {
     let hsts_val = first_header(headers, "strict-transport-security").map(str::to_owned);
@@ -510,10 +581,18 @@ fn audit_security_headers(
             }),
             Some(v) => match parse_hsts_max_age(v) {
                 Some(age) if age >= MIN_HSTS_MAX_AGE_SECS => {}
-                _ => issues.push(Issue {
-                    code: "WEAK_HSTS_MAX_AGE".to_owned(),
-                    severity: Severity::Warn,
-                    message: format!("HSTS max-age should be at least {MIN_HSTS_MAX_AGE_SECS} seconds (180 days)."),
+                _ => issues.push(if is_shopify {
+                    Issue {
+                        code: "WEAK_HSTS_MAX_AGE".to_owned(),
+                        severity: Severity::Info,
+                        message: "HSTS max-age is below 180 days (managed by Shopify platform defaults; cannot be overridden by store owners).".to_owned(),
+                    }
+                } else {
+                    Issue {
+                        code: "WEAK_HSTS_MAX_AGE".to_owned(),
+                        severity: Severity::Warn,
+                        message: format!("HSTS max-age should be at least {MIN_HSTS_MAX_AGE_SECS} seconds (180 days)."),
+                    }
                 }),
             },
         }
@@ -585,14 +664,14 @@ fn detect_origin_leak(
 
     for &v4 in &spf.bare_ipv4s {
         let ip = IpAddr::V4(v4);
-        if !is_cloudflare_ip(ip) {
+        if !is_cloudflare_ip(ip) && !is_shopify_ip(ip) {
             leaked_ips.push(v4.to_string());
         }
     }
 
     if spf.has_a_mechanism {
         for &ip in resolved_domain_ips {
-            if is_public_global_ip(ip) && !is_cloudflare_ip(ip) {
+            if is_public_global_ip(ip) && !is_cloudflare_ip(ip) && !is_shopify_ip(ip) {
                 let s = ip.to_string();
                 if !leaked_ips.contains(&s) {
                     leaked_ips.push(s);
@@ -606,7 +685,7 @@ fn detect_origin_leak(
     }
 
     let msg = format!(
-        "Origin server IP may be visible via SPF ({}) — verify origin firewall restricts ports 80/443 to Cloudflare IPs.",
+        "Non-Cloudflare IP(s) found in SPF ({}) — these may be dedicated mail servers, or if any host your web origin, restrict ports 80/443 to Cloudflare IPs.",
         leaked_ips.join(", ")
     );
     issues.push(Issue {
@@ -947,5 +1026,84 @@ mod tests {
                 .iter()
                 .any(|i| i.code == "TLS_NOT_1_3" && i.severity == Severity::Info)
         );
+    }
+
+    #[test]
+    fn shopify_anycast_ip_is_excluded_from_origin_leak() {
+        let snapshot = RawHttpSnapshot {
+            domain: "earache.com".to_owned(),
+            final_headers: vec![
+                ("server".to_owned(), "cloudflare".to_owned()),
+                ("cf-ray".to_owned(), "abc-LHR".to_owned()),
+                ("x-shopid".to_owned(), "123456".to_owned()),
+            ],
+            spf_signals: SpfOriginSignals {
+                bare_ipv4s: vec![Ipv4Addr::new(23, 227, 38, 65)],
+                has_a_mechanism: true,
+            },
+            resolved_domain_ips: vec![IpAddr::V4(Ipv4Addr::new(23, 227, 38, 65))],
+            ..Default::default()
+        };
+
+        let report = audit_http(&snapshot);
+        assert!(report.origin_leak_warning.is_none());
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|i| i.code == "ORIGIN_IP_LEAK_RISK")
+        );
+        assert_eq!(
+            report.cache.detected_cdn.as_deref(),
+            Some("Shopify (Cloudflare)")
+        );
+    }
+
+    #[test]
+    fn shopify_platform_downgrades_managed_hsts_cache_and_cookies_to_info() {
+        let mut headers = base_headers();
+        headers.retain(|(k, _)| k != "strict-transport-security");
+        headers.push(("server".to_owned(), "cloudflare".to_owned()));
+        headers.push(("cf-ray".to_owned(), "12345-WAW".to_owned()));
+        headers.push(("cf-cache-status".to_owned(), "DYNAMIC".to_owned()));
+        headers.push(("x-shopid".to_owned(), "99999".to_owned()));
+        headers.push((
+            "strict-transport-security".to_owned(),
+            "max-age=7889238".to_owned(),
+        ));
+        headers.push((
+            "set-cookie".to_owned(),
+            "localization=US; Path=/; HttpOnly".to_owned(),
+        ));
+
+        let snapshot = RawHttpSnapshot {
+            domain: "shop.test".to_owned(),
+            redirect_chain: vec![RedirectHop {
+                url: "https://shop.test/".to_owned(),
+                status: 200,
+                location: None,
+            }],
+            final_headers: headers,
+            ..Default::default()
+        };
+
+        let report = audit_http(&snapshot);
+        for code in [
+            "WEAK_HSTS_MAX_AGE",
+            "CF_COOKIE_BYPASSES_CACHE",
+            "COOKIE_MISSING_SECURE",
+        ] {
+            let issue = report
+                .issues
+                .iter()
+                .find(|i| i.code == code)
+                .unwrap_or_else(|| panic!("expected {code} in {:?}", report.issues));
+            assert_eq!(issue.severity, Severity::Info, "{code} should be Info");
+            assert!(
+                issue.message.contains("Shopify"),
+                "{code} should mention Shopify: {}",
+                issue.message
+            );
+        }
     }
 }

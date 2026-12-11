@@ -65,6 +65,19 @@ function renderLookupMeter(spf, container) {
   }
 }
 
+function formatBreakableTag(text) {
+  const parts = String(text).split(/(?<=[=:@,])/).filter(Boolean);
+  if (parts.length <= 1) return text;
+  const frag = document.createDocumentFragment();
+  parts.forEach((part, idx) => {
+    frag.appendChild(document.createTextNode(part));
+    if (idx < parts.length - 1) {
+      frag.appendChild(document.createElement("wbr"));
+    }
+  });
+  return frag;
+}
+
 function renderEmailCard(dns, container) {
   container.replaceChildren();
   container.appendChild(el("h3", {}, "Email Auth (MX / SPF / DKIM / DMARC)"));
@@ -111,7 +124,7 @@ function renderEmailCard(dns, container) {
   if (dns.dmarc.found && Object.keys(dns.dmarc.tags || {}).length > 0) {
     const tagList = el("div", { className: "tag-list" });
     for (const [k, v] of Object.entries(dns.dmarc.tags)) {
-      tagList.appendChild(el("span", { className: "tag-chip" }, `${k}=${v}`));
+      tagList.appendChild(el("span", { className: "tag-chip" }, formatBreakableTag(`${k}=${v}`)));
     }
     list.appendChild(
       el("li", { className: "kv-row kv-row--stacked" }, [
@@ -233,7 +246,7 @@ function renderOriginAndFindingsCard(report, container) {
       el(
         "p",
         { className: "note-box" },
-        report.http.cache?.detectedCdn === "Cloudflare"
+        report.http.cache?.detectedCdn?.includes("Cloudflare")
           ? "No origin IP leak detected in root SPF records."
           : "No Cloudflare origin-IP leak detected."
       )

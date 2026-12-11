@@ -5,6 +5,16 @@ All notable changes to **Mail & Edge X-Ray** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-11
+
+### Fixed
+- **Persisted DKIM & MX Findings:** Included `dns.issues` (`MX_LOOKUP_FAILED`) and `dns.dkim.issues` (`M365_MISSING_DKIM`) in `ScanReport`, `calculate_score`, `generate_fixes`, CLI Markdown reports, and the web UI Findings list.
+- **RFC 7208 SPF Parser Precision:** Upgraded `UNKNOWN_MECHANISM` (e.g. trailing commas like `-all,`) from `Warn` to `Error` (`PermError`, RFC 7208 §4.6.1/§8.1) with automatic punctuation-typo repair in `Minimal Fix Patch`, and restricted `NEUTRAL_ALL` (`?all`) warnings to effective terminal records so included `?all` records no longer trigger false positives.
+- **Batch CLI UTF-8 BOM Support:** Stripped leading `\u{feff}` BOM characters in `parse_batch_domains` so PowerShell UTF-8 files with `#` comments parse cleanly.
+- **Shopify & Vercel Noise Reduction:** Excluded Shopify edge IP range `23.227.38.0/24` from `ORIGIN_IP_LEAK_RISK`, clarified that non-Cloudflare SPF IPs may be dedicated mail servers, downgraded Shopify-managed HSTS/cookie/DYNAMIC cache notices to `Info` without emitting `(nginx)` snippets, and generated `vercel.json` / Next.js / Vercel Domain fix snippets for Vercel-hosted domains.
+- **DMARC `ruf=` Guidance & Tag Wrapping:** Refined `DMARC_NONE_NO_RUA` when `ruf=` is present without `rua=` to note that major providers ignore forensic (`ruf=`) reports, and improved `.tag-chip` wrapping with `<wbr>` boundaries at `=`, `:`, `@`, and `,`.
+- **IPv6 SSRF Guard:** Verified `2002::/16` (6to4), `2001::/32` (Teredo), and `fec0::/10` (deprecated site-local) remain blocked and covered by unit tests.
+
 ## [0.1.1] - 2026-12-10
 
 ### Added

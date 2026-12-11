@@ -5,6 +5,12 @@ All notable changes to **Mail & Edge X-Ray** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-11
+
+### Added
+- **Social & SEO Assets:** Added raster `1200×630` Open Graph preview card (`static/og-image.png`), terminal-styled `static/favicon.svg`, `static/robots.txt` (`Disallow: /api/`), and canonical, Open Graph, and Twitter/X card meta tags in `static/index.html`.
+- **Clickable Header Branding:** Wrapped the header brand (`>_ mail-edge-xray v{{VERSION}}`) in a link to `https://xray.badtrip.software/` with accessible focus and hover styling.
+
 ## [0.1.2] - 2026-12-11
 
 ### Fixed

@@ -461,4 +461,99 @@ mod tests {
             "nosniff"
         );
     }
+
+    #[tokio::test]
+    async fn serves_social_seo_metadata_and_static_assets() {
+        let app = test_app();
+
+        let home = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(home.status(), StatusCode::OK);
+        assert!(home.headers().get("x-robots-tag").is_none());
+        let html = String::from_utf8(
+            home.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        for needle in [
+            "og:image",
+            "twitter:card",
+            "rel=\"canonical\"",
+            "favicon.svg",
+            "<a class=\"brand\" href=\"https://xray.badtrip.software/\">",
+        ] {
+            assert!(html.contains(needle), "index.html missing '{needle}'");
+        }
+
+        let og = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/og-image.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(og.status(), StatusCode::OK);
+        assert!(
+            og.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("image/png")
+        );
+        let og_bytes = og.into_body().collect().await.unwrap().to_bytes();
+        assert!(og_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let fav = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/favicon.svg")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fav.status(), StatusCode::OK);
+        assert!(
+            fav.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("image/svg+xml")
+        );
+
+        let robots = app
+            .oneshot(
+                Request::builder()
+                    .uri("/robots.txt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(robots.status(), StatusCode::OK);
+        let robots_body = String::from_utf8(
+            robots
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(robots_body.contains("Disallow: /api/"));
+    }
 }

@@ -5,6 +5,28 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Mail &amp; Edge X-Ray — Interactive SPF Graph &amp; Security Auditor</title>
   <meta name="description" content="Passive DNS/SPF lookup tree visualizer, MX/DKIM/DMARC auditor, and HTTP security header, TLS, cache &amp; origin leak checker.">
+  <link rel="canonical" href="https://xray.badtrip.software/">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <meta name="theme-color" content="#0a0a0a">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Mail &amp; Edge X-Ray">
+  <meta property="og:url" content="https://xray.badtrip.software/">
+  <meta property="og:title" content="Mail &amp; Edge X-Ray — Interactive SPF Tree &amp; Edge Security Auditor">
+  <meta property="og:description" content="Single-binary Rust auditor for SPF lookup trees, MX/DKIM/DMARC, MTA-STS, TLS, and HTTP security headers. No login, 3 offline demo presets.">
+  <meta property="og:image" content="https://xray.badtrip.software/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Mail &amp; Edge X-Ray interactive SPF lookup tree and email/HTTP security audit">
+
+  <!-- Twitter / X -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:site" content="@badtripsoft">
+  <meta name="twitter:title" content="Mail &amp; Edge X-Ray — Interactive SPF Tree &amp; Edge Security Auditor">
+  <meta name="twitter:description" content="Single-binary Rust auditor for SPF lookup trees, MX/DKIM/DMARC, MTA-STS, TLS, and HTTP security headers. No login, 3 offline demo presets.">
+  <meta name="twitter:image" content="https://xray.badtrip.software/og-image.png">
+  <meta name="twitter:image:alt" content="Mail &amp; Edge X-Ray interactive SPF lookup tree and email/HTTP security audit">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap">
@@ -15,11 +37,11 @@
 
   <header class="site-header">
     <div class="container header-inner">
-      <div class="brand">
+      <a class="brand" href="https://xray.badtrip.software/">
         <span class="brand-prompt" aria-hidden="true">&gt;_</span>
         <span class="brand-name">mail-edge-xray</span>
         <span class="brand-tag">v{{VERSION}}</span>
-      </div>
+      </a>
       <nav aria-label="Primary">
         <a class="nav-link" href="https://github.com/carthage84/mail-edge-xray" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a class="nav-link" href="https://badtrip.software" target="_blank" rel="noopener noreferrer">badtrip.software</a>

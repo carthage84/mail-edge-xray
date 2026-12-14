@@ -59,9 +59,18 @@ fn count_passed_checks(dns: &DnsReport, http: &HttpReport) -> usize {
         passed += 1;
     }
 
-    // 2. Enforced DMARC (quarantine or reject)
+    // 2. Enforced DMARC (quarantine or reject; respect `sp=` when inherited on a subdomain)
+    let effective_dmarc_policy = if dns.dmarc.inherited_from.is_some() {
+        dns.dmarc
+            .tags
+            .get("sp")
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| dns.dmarc.tags.get("p"))
+    } else {
+        dns.dmarc.tags.get("p")
+    };
     if dns.dmarc.found
-        && dns.dmarc.tags.get("p").is_some_and(|p| {
+        && effective_dmarc_policy.is_some_and(|p| {
             p.eq_ignore_ascii_case("quarantine") || p.eq_ignore_ascii_case("reject")
         })
     {
@@ -618,6 +627,7 @@ mod tests {
                 records_found: 1,
                 raw: Some("v=DMARC1; p=quarantine;".to_owned()),
                 tags: BTreeMap::from([("p".to_owned(), "quarantine".to_owned())]),
+                inherited_from: None,
                 issues: vec![],
             },
             dkim: DkimReport {
@@ -633,6 +643,7 @@ mod tests {
             caa: CaaReport {
                 found: true,
                 records: vec!["0 issue \"letsencrypt.org\"".to_owned()],
+                inherited_from: None,
                 issues: vec![],
             },
             mta_sts: MtaStsReport {

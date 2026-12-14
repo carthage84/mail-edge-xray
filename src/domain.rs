@@ -160,6 +160,47 @@ pub fn validate_domain(input: &str) -> Result<ValidatedDomain, DomainError> {
     Ok(ValidatedDomain(ascii))
 }
 
+/// Returns the registrable organizational domain using the Mozilla Public Suffix List (RFC 7489 §3.2).
+///
+/// Examples:
+/// - `news.ycombinator.com` -> `Some("ycombinator.com")`
+/// - `shop.example.co.uk` -> `Some("example.co.uk")`
+/// - `example.co.uk` -> `Some("example.co.uk")`
+/// - `co.uk` -> `None`
+pub fn organizational_domain(domain: &str) -> Option<String> {
+    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    let registrable = psl::domain(normalized.as_bytes())?;
+    let org = std::str::from_utf8(registrable.as_bytes()).ok()?;
+    Some(org.to_owned())
+}
+
+/// Returns strict ancestor domains climbing label-by-label up to and including the organizational domain.
+///
+/// Used for RFC 8659 §3 CAA tree climbing without ever querying a public suffix/TLD.
+pub fn parent_domains_up_to_org(domain: &str) -> Vec<String> {
+    let normalized = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let Some(org) = organizational_domain(&normalized) else {
+        return Vec::new();
+    };
+    if normalized == org {
+        return Vec::new();
+    }
+
+    let mut parents = Vec::new();
+    let mut current = normalized.as_str();
+    while let Some((_, rest)) = current.split_once('.') {
+        parents.push(rest.to_owned());
+        if rest == org {
+            break;
+        }
+        current = rest;
+    }
+    parents
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +321,41 @@ mod tests {
         let over_253 = format!("{label62}.{label62}.{label62}.{label62}.com");
         assert!(over_253.len() > 253);
         assert_eq!(validate_domain(&over_253), Err(DomainError::TooLong));
+    }
+
+    #[test]
+    fn organizational_and_parent_domains_respect_public_suffix_list() {
+        assert_eq!(
+            organizational_domain("news.ycombinator.com").as_deref(),
+            Some("ycombinator.com")
+        );
+        assert_eq!(
+            organizational_domain("www.github.com").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            organizational_domain("shop.example.co.uk").as_deref(),
+            Some("example.co.uk")
+        );
+        assert_eq!(
+            organizational_domain("example.co.uk").as_deref(),
+            Some("example.co.uk")
+        );
+        assert_eq!(
+            organizational_domain("sub.example.com.au").as_deref(),
+            Some("example.com.au")
+        );
+        assert_eq!(organizational_domain("co.uk"), None);
+
+        assert_eq!(
+            parent_domains_up_to_org("a.b.example.co.uk"),
+            vec!["b.example.co.uk".to_owned(), "example.co.uk".to_owned()]
+        );
+        assert_eq!(
+            parent_domains_up_to_org("news.ycombinator.com"),
+            vec!["ycombinator.com".to_owned()]
+        );
+        assert!(parent_domains_up_to_org("example.co.uk").is_empty());
+        assert!(parent_domains_up_to_org("github.com").is_empty());
     }
 }

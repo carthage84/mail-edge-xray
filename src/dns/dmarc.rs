@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 
 use crate::dns::{DnsError, DnsLookup};
+use crate::domain::organizational_domain;
 use crate::model::{DmarcReport, Issue, Severity};
 
-/// Queries and audits `_dmarc.<domain>` TXT records.
+/// Queries and audits `_dmarc.<domain>` TXT records, falling back to the organizational domain per RFC 7489 §6.6.3.
 pub async fn analyze_dmarc<D: DnsLookup + ?Sized>(
     dns: &D,
     domain: &str,
@@ -23,6 +24,7 @@ pub async fn analyze_dmarc<D: DnsLookup + ?Sized>(
                 records_found: 0,
                 raw: None,
                 tags: BTreeMap::new(),
+                inherited_from: None,
                 issues: vec![Issue {
                     code: "DMARC_LOOKUP_FAILED".to_owned(),
                     severity: Severity::Warn,
@@ -32,10 +34,50 @@ pub async fn analyze_dmarc<D: DnsLookup + ?Sized>(
         }
     };
 
-    let dmarc_records: Vec<String> = txt_records
+    let mut dmarc_records: Vec<String> = txt_records
         .into_iter()
         .filter(|rec| is_dmarc_record(rec))
         .collect();
+    let mut active_dmarc_domain = dmarc_domain.clone();
+    let mut inherited_from: Option<String> = None;
+
+    // RFC 7489 §6.6.3: if no DMARC record exists on a subdomain, fall back to the organizational domain.
+    if dmarc_records.is_empty()
+        && let Some(org_domain) = organizational_domain(&domain_lower)
+        && org_domain != domain_lower
+    {
+        let org_dmarc_domain = format!("_dmarc.{org_domain}");
+        match dns.txt(&org_dmarc_domain).await {
+            Ok(records) => {
+                let org_dmarc: Vec<String> = records
+                    .into_iter()
+                    .filter(|rec| is_dmarc_record(rec))
+                    .collect();
+                if !org_dmarc.is_empty() {
+                    dmarc_records = org_dmarc;
+                    active_dmarc_domain = org_dmarc_domain;
+                    inherited_from = Some(org_domain);
+                }
+            }
+            Err(DnsError::NxDomain | DnsError::NoData) => {}
+            Err(DnsError::LookupFailed(msg)) => {
+                return DmarcReport {
+                    found: false,
+                    records_found: 0,
+                    raw: None,
+                    tags: BTreeMap::new(),
+                    inherited_from: None,
+                    issues: vec![Issue {
+                        code: "DMARC_LOOKUP_FAILED".to_owned(),
+                        severity: Severity::Warn,
+                        message: format!(
+                            "Failed to query organizational DMARC record at {org_dmarc_domain}: {msg}"
+                        ),
+                    }],
+                };
+            }
+        }
+    }
 
     let records_found = dmarc_records.len();
     if records_found == 0 {
@@ -53,6 +95,7 @@ pub async fn analyze_dmarc<D: DnsLookup + ?Sized>(
             records_found: 0,
             raw: None,
             tags: BTreeMap::new(),
+            inherited_from: None,
             issues: vec![Issue {
                 code: "MISSING_DMARC".to_owned(),
                 severity: Severity::Error,
@@ -67,7 +110,7 @@ pub async fn analyze_dmarc<D: DnsLookup + ?Sized>(
             code: "MULTIPLE_DMARC_RECORDS".to_owned(),
             severity: Severity::Error,
             message: format!(
-                "Found {records_found} v=DMARC1 records at {dmarc_domain}; RFC 7489 §6.6.3 treats multiple DMARC records as invalid."
+                "Found {records_found} v=DMARC1 records at {active_dmarc_domain}; RFC 7489 §6.6.3 treats multiple DMARC records as invalid."
             ),
         });
     }
@@ -75,13 +118,14 @@ pub async fn analyze_dmarc<D: DnsLookup + ?Sized>(
     let raw = dmarc_records[0].clone();
     let tags = parse_dmarc_tags(&raw);
 
-    validate_dmarc_tags(&tags, has_active_mx, &mut issues);
+    validate_dmarc_tags(&tags, has_active_mx, inherited_from.is_some(), &mut issues);
 
     DmarcReport {
         found: true,
         records_found,
         raw: Some(raw),
         tags,
+        inherited_from,
         issues,
     }
 }
@@ -115,17 +159,33 @@ fn parse_dmarc_tags(raw: &str) -> BTreeMap<String, String> {
 fn validate_dmarc_tags(
     tags: &BTreeMap<String, String>,
     has_active_mx: bool,
+    is_inherited: bool,
     issues: &mut Vec<Issue>,
 ) {
-    match tags.get("p").map(|s| s.to_ascii_lowercase()).as_deref() {
+    // RFC 7489 §6.3: subdomains inheriting an organizational record use `sp=` if present, else `p=`.
+    let (policy_tag, effective_policy) = if is_inherited {
+        if let Some(sp) = tags.get("sp").filter(|v| !v.trim().is_empty()) {
+            ("sp", Some(sp.to_ascii_lowercase()))
+        } else {
+            ("p", tags.get("p").map(|s| s.to_ascii_lowercase()))
+        }
+    } else {
+        ("p", tags.get("p").map(|s| s.to_ascii_lowercase()))
+    };
+
+    match effective_policy.as_deref() {
         Some("none") => {
             let has_rua = tags.get("rua").is_some_and(|v| !v.trim().is_empty());
             let has_ruf = tags.get("ruf").is_some_and(|v| !v.trim().is_empty());
             if !has_rua {
                 let message = if has_ruf {
-                    "DMARC policy is p=none with ruf= but no rua=; Gmail, Microsoft, and Yahoo ignore forensic (ruf=) reports and only send aggregate (rua=) reports.".to_owned()
+                    format!(
+                        "DMARC policy is {policy_tag}=none with ruf= but no rua=; Gmail, Microsoft, and Yahoo ignore forensic (ruf=) reports and only send aggregate (rua=) reports."
+                    )
                 } else {
-                    "DMARC policy is p=none without rua=; monitoring is enabled, but nobody receives aggregate reports.".to_owned()
+                    format!(
+                        "DMARC policy is {policy_tag}=none without rua=; monitoring is enabled, but nobody receives aggregate reports."
+                    )
                 };
                 issues.push(Issue {
                     code: "DMARC_NONE_NO_RUA".to_owned(),
@@ -136,7 +196,9 @@ fn validate_dmarc_tags(
                 issues.push(Issue {
                     code: "DMARC_MONITORING_ONLY".to_owned(),
                     severity: Severity::Info,
-                    message: "DMARC is in monitoring mode (p=none with rua=); ready to enforce p=quarantine or p=reject.".to_owned(),
+                    message: format!(
+                        "DMARC is in monitoring mode ({policy_tag}=none with rua=); ready to enforce {policy_tag}=quarantine or {policy_tag}=reject."
+                    ),
                 });
             }
             if !has_active_mx {
@@ -163,7 +225,9 @@ fn validate_dmarc_tags(
             issues.push(Issue {
                 code: "INVALID_DMARC_POLICY".to_owned(),
                 severity: Severity::Error,
-                message: "DMARC record is missing a valid 'p=' policy (must be none, quarantine, or reject).".to_owned(),
+                message: format!(
+                    "DMARC record is missing a valid '{policy_tag}=' policy (must be none, quarantine, or reject)."
+                ),
             });
         }
     }
@@ -348,5 +412,56 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn subdomain_inherits_org_dmarc_with_and_without_sp() {
+        // Subdomain inherits org p=reject when sp= is absent.
+        let dns_p = MockDns::new().with_txt(
+            "_dmarc.ycombinator.com",
+            vec!["v=DMARC1; p=reject; rua=mailto:dmarc@ycombinator.com"],
+        );
+        let r_p = analyze_dmarc(&dns_p, "news.ycombinator.com", true).await;
+        assert!(r_p.found);
+        assert_eq!(r_p.inherited_from.as_deref(), Some("ycombinator.com"));
+        assert!(r_p.issues.is_empty(), "unexpected: {:?}", r_p.issues);
+
+        // Subdomain respects sp=none overriding org p=reject.
+        let dns_sp_none =
+            MockDns::new().with_txt("_dmarc.example.co.uk", vec!["v=DMARC1; p=reject; sp=none;"]);
+        let r_sp_none = analyze_dmarc(&dns_sp_none, "mail.example.co.uk", true).await;
+        assert!(r_sp_none.found);
+        assert_eq!(r_sp_none.inherited_from.as_deref(), Some("example.co.uk"));
+        assert!(
+            r_sp_none
+                .issues
+                .iter()
+                .any(|i| i.code == "DMARC_NONE_NO_RUA" && i.severity == Severity::Warn)
+        );
+        assert!(!r_sp_none.issues.iter().any(|i| i.code == "MISSING_DMARC"));
+
+        // Subdomain respects sp=reject overriding org p=none.
+        let dns_sp_reject = MockDns::new().with_txt(
+            "_dmarc.github.com",
+            vec!["v=DMARC1; p=none; sp=reject; rua=mailto:dmarc@github.com"],
+        );
+        let r_sp_reject = analyze_dmarc(&dns_sp_reject, "www.github.com", true).await;
+        assert!(r_sp_reject.found);
+        assert_eq!(r_sp_reject.inherited_from.as_deref(), Some("github.com"));
+        assert!(
+            r_sp_reject.issues.is_empty(),
+            "sp=reject should override p=none: {:?}",
+            r_sp_reject.issues
+        );
+    }
+
+    #[tokio::test]
+    async fn apex_on_two_part_tld_does_not_query_public_suffix() {
+        let dns = MockDns::new().with_txt("_dmarc.co.uk", vec!["v=DMARC1; p=reject"]);
+        let report = analyze_dmarc(&dns, "example.co.uk", true).await;
+        assert!(!report.found);
+        assert!(report.inherited_from.is_none());
+        assert_eq!(dns.query_count(), 1);
+        assert!(report.issues.iter().any(|i| i.code == "MISSING_DMARC"));
     }
 }

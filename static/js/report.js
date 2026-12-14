@@ -106,7 +106,10 @@ function renderEmailCard(dns, container) {
     )
   );
 
-  const dmarcP = dns.dmarc.tags?.p || "missing";
+  const effectiveDmarcTag =
+    dns.dmarc.inheritedFrom && dns.dmarc.tags?.sp ? "sp" : "p";
+  const dmarcP = dns.dmarc.tags?.[effectiveDmarcTag] || "missing";
+  const dmarcVia = dns.dmarc.inheritedFrom ? ` · via ${dns.dmarc.inheritedFrom}` : "";
   const dmarcHasErr = (dns.dmarc.issues || []).some((i) => i.severity === "error");
   list.appendChild(
     kvRow(
@@ -114,10 +117,10 @@ function renderEmailCard(dns, container) {
       !dns.dmarc.found
         ? badge("MISSING", "error")
         : dmarcHasErr
-        ? badge(`FAIL (p=${dmarcP})`, "error")
+        ? badge(`FAIL (${effectiveDmarcTag}=${dmarcP}${dmarcVia})`, "error")
         : dmarcP === "quarantine" || dmarcP === "reject"
-        ? badge(`PASS (p=${dmarcP})`, "pass")
-        : badge(`p=${dmarcP}`, "warn")
+        ? badge(`PASS (${effectiveDmarcTag}=${dmarcP}${dmarcVia})`, "pass")
+        : badge(`${effectiveDmarcTag}=${dmarcP}${dmarcVia}`, "warn")
     )
   );
 
@@ -147,11 +150,12 @@ function renderEmailCard(dns, container) {
     )
   );
 
+  const caaVia = dns.caa?.inheritedFrom ? ` · via ${dns.caa.inheritedFrom}` : "";
   list.appendChild(
     kvRow(
       "CAA",
       dns.caa?.found
-        ? badge(`${dns.caa.records.length} record(s)`, "pass")
+        ? badge(`${dns.caa.records.length} record(s)${caaVia}`, "pass")
         : badge("Not set", "info")
     )
   );
@@ -372,7 +376,11 @@ export function buildMarkdownSummary(report) {
     `- **Score:** ${report.score.errors} errors, ${report.score.warnings} warnings, ${report.score.passed} passed (${report.durationMs} ms)`,
     `- **Mail Provider:** ${report.dns.detectedMailProvider}`,
     `- **SPF:** \`${report.dns.spf.raw || "missing"}\` (${report.dns.spf.totalLookups}/10 lookups, ${report.dns.spf.voidLookups}/2 void)`,
-    `- **DMARC:** \`${report.dns.dmarc.raw || "missing"}\``,
+    `- **DMARC:** \`${report.dns.dmarc.raw || "missing"}\`${
+      report.dns.dmarc.inheritedFrom
+        ? ` (inherited from \`${report.dns.dmarc.inheritedFrom}\`)`
+        : ""
+    }`,
   ];
 
   if (report.http.tls) {

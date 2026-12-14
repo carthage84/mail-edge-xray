@@ -307,8 +307,7 @@ impl DnsLookup for HickoryDns {
 }
 
 fn should_retry_tcp(err: &NetError) -> bool {
-    matches!(err, NetError::Truncated)
-        || err.to_string().to_ascii_lowercase().contains("truncated")
+    matches!(err, NetError::Truncated) || err.to_string().to_ascii_lowercase().contains("truncated")
 }
 
 fn fqdn(domain: &str) -> String {

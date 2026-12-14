@@ -47,6 +47,7 @@ pub trait DnsLookup: Send + Sync {
 #[derive(Clone)]
 pub struct HickoryDns {
     resolver: TokioResolver,
+    tcp_resolver: TokioResolver,
 }
 
 impl HickoryDns {
@@ -56,7 +57,7 @@ impl HickoryDns {
             return Err("at least one DNS server address is required".to_owned());
         }
 
-        let name_servers = servers
+        let udp_and_tcp_servers = servers
             .iter()
             .map(|addr| {
                 let mut ns = NameServerConfig::udp_and_tcp(addr.ip());
@@ -67,29 +68,62 @@ impl HickoryDns {
             })
             .collect();
 
-        let config = ResolverConfig::from_name_servers(name_servers);
+        let tcp_only_servers = servers
+            .iter()
+            .map(|addr| {
+                let mut ns = NameServerConfig::tcp(addr.ip());
+                for conn in &mut ns.connections {
+                    conn.port = addr.port();
+                }
+                ns
+            })
+            .collect();
+
         let mut opts = ResolverOpts::default();
         opts.timeout = timeout;
         opts.attempts = 2;
         opts.cache_size = 0;
+        opts.edns0 = true;
+        opts.try_tcp_on_error = true;
+        // Avoid concurrent UDP queries racing on truncation and poisoning `disable_udp` before TCP retry.
+        opts.num_concurrent_reqs = 1;
 
-        let resolver = Resolver::builder_with_config(config, TokioRuntimeProvider::default())
-            .with_options(opts)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let resolver = Resolver::builder_with_config(
+            ResolverConfig::from_name_servers(udp_and_tcp_servers),
+            TokioRuntimeProvider::default(),
+        )
+        .with_options(opts.clone())
+        .build()
+        .map_err(|e| e.to_string())?;
 
-        Ok(Self { resolver })
+        let tcp_resolver = Resolver::builder_with_config(
+            ResolverConfig::from_name_servers(tcp_only_servers),
+            TokioRuntimeProvider::default(),
+        )
+        .with_options(opts)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            resolver,
+            tcp_resolver,
+        })
     }
 }
 
 #[async_trait]
 impl DnsLookup for HickoryDns {
     async fn txt(&self, domain: &str) -> Result<Vec<String>, DnsError> {
-        let lookup = self
-            .resolver
-            .txt_lookup(fqdn(domain))
-            .await
-            .map_err(map_net_error)?;
+        let name = fqdn(domain);
+        let lookup = match self.resolver.txt_lookup(name.clone()).await {
+            Ok(res) => res,
+            Err(err) if should_retry_tcp(&err) => self
+                .tcp_resolver
+                .txt_lookup(name)
+                .await
+                .map_err(map_net_error)?,
+            Err(err) => return Err(map_net_error(err)),
+        };
 
         let mut records = Vec::new();
         for record in lookup.answers() {
@@ -111,11 +145,16 @@ impl DnsLookup for HickoryDns {
     }
 
     async fn mx(&self, domain: &str) -> Result<Vec<MxRecord>, DnsError> {
-        let lookup = self
-            .resolver
-            .mx_lookup(fqdn(domain))
-            .await
-            .map_err(map_net_error)?;
+        let name = fqdn(domain);
+        let lookup = match self.resolver.mx_lookup(name.clone()).await {
+            Ok(res) => res,
+            Err(err) if should_retry_tcp(&err) => self
+                .tcp_resolver
+                .mx_lookup(name)
+                .await
+                .map_err(map_net_error)?,
+            Err(err) => return Err(map_net_error(err)),
+        };
 
         let mut records: Vec<MxRecord> = lookup
             .answers()
@@ -146,10 +185,25 @@ impl DnsLookup for HickoryDns {
 
     async fn ips(&self, domain: &str) -> Result<Vec<IpAddr>, DnsError> {
         let name = fqdn(domain);
-        let (v4_res, v6_res) = tokio::join!(
-            self.resolver.ipv4_lookup(name.clone()),
-            self.resolver.ipv6_lookup(name)
-        );
+        let v4_fut = async {
+            match self.resolver.ipv4_lookup(name.clone()).await {
+                Ok(res) => Ok(res),
+                Err(err) if should_retry_tcp(&err) => {
+                    self.tcp_resolver.ipv4_lookup(name.clone()).await
+                }
+                Err(err) => Err(err),
+            }
+        };
+        let v6_fut = async {
+            match self.resolver.ipv6_lookup(name.clone()).await {
+                Ok(res) => Ok(res),
+                Err(err) if should_retry_tcp(&err) => {
+                    self.tcp_resolver.ipv6_lookup(name.clone()).await
+                }
+                Err(err) => Err(err),
+            }
+        };
+        let (v4_res, v6_res) = tokio::join!(v4_fut, v6_fut);
 
         let mut ips = Vec::new();
         let mut errs = Vec::new();
@@ -196,7 +250,15 @@ impl DnsLookup for HickoryDns {
     }
 
     async fn cname(&self, domain: &str) -> Result<Option<String>, DnsError> {
-        match self.resolver.lookup(fqdn(domain), RecordType::CNAME).await {
+        let name = fqdn(domain);
+        let lookup_res = match self.resolver.lookup(name.clone(), RecordType::CNAME).await {
+            Ok(res) => Ok(res),
+            Err(err) if should_retry_tcp(&err) => {
+                self.tcp_resolver.lookup(name, RecordType::CNAME).await
+            }
+            Err(err) => Err(err),
+        };
+        match lookup_res {
             Ok(lookup) => {
                 for record in lookup.answers() {
                     if let RData::CNAME(cname) = &record.data {
@@ -213,11 +275,16 @@ impl DnsLookup for HickoryDns {
     }
 
     async fn caa(&self, domain: &str) -> Result<Vec<String>, DnsError> {
-        let lookup = self
-            .resolver
-            .lookup(fqdn(domain), RecordType::CAA)
-            .await
-            .map_err(map_net_error)?;
+        let name = fqdn(domain);
+        let lookup = match self.resolver.lookup(name.clone(), RecordType::CAA).await {
+            Ok(res) => res,
+            Err(err) if should_retry_tcp(&err) => self
+                .tcp_resolver
+                .lookup(name, RecordType::CAA)
+                .await
+                .map_err(map_net_error)?,
+            Err(err) => return Err(map_net_error(err)),
+        };
 
         let records: Vec<String> = lookup
             .answers()
@@ -237,6 +304,11 @@ impl DnsLookup for HickoryDns {
             Ok(records)
         }
     }
+}
+
+fn should_retry_tcp(err: &NetError) -> bool {
+    matches!(err, NetError::Truncated)
+        || err.to_string().to_ascii_lowercase().contains("truncated")
 }
 
 fn fqdn(domain: &str) -> String {

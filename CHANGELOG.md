@@ -5,6 +5,22 @@ All notable changes to **Mail & Edge X-Ray** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-14
+
+### Security
+- **Self-Probe Loop & Abuse Protection:** Rejected `HEAD` (`405`), probe self-calls (`X-Mail-Edge-XRay-Probe` header / `mail-edge-xray/` User-Agent, `403`), and cross-site browser requests (`Sec-Fetch-Site: cross-site`, `403`) on `/api/scan`. Restricted HTTP `HEAD -> GET` fallback to query-free root or same-organizational-domain hops, added a bounded semaphore wait timeout (`503` fail-fast), and added an in-process per-IP rate limiter (`XRAY_RATE_LIMIT_PER_MIN`, default `30`).
+- **SPF Internal DNS Protection:** Validated SPF lookup targets (`include:`, `a:`, `mx:`, `exists:`, `redirect=`) to block internal/private TLDs (`.internal`, `.local`, `.corp`, `.lan`, `.arpa`, etc.) while keeping `_`-prefixed SPF labels valid.
+- **Strict CSP & Self-Hosted Fonts:** Bundled unmodified Latin variable `.woff2` fonts for Inter and Fira Code (SIL OFL 1.1, ~83 KB total, with license notices in `THIRD_PARTY_LICENSES.md` and `static/fonts/`), removed Google Fonts external requests, and added a strict `Content-Security-Policy` (`default-src 'self'`) on `/`.
+- **Defense-in-Depth `systemd` Egress Filter:** Added `IPAddressDeny` for link-local and RFC 1918 / ULA ranges in `deploy/mail-edge-xray.service` while preserving `127.0.0.1` for local reverse proxies.
+
+### Fixed
+- **Audit Precision (Eliminated False Passes):**
+  - **TLS Inspection:** Shared `WebPkiServerVerifier` via `LazyLock` (zero per-scan root-store cloning) wrapped with passive certificate inspection so expired, self-signed, and SAN-mismatched certificates report real `daysRemaining`, `sanMatches`, `TLS_EXPIRED`, `TLS_SAN_MISMATCH`, and `TLS_INVALID`.
+  - **HTTP Headers:** Rejected `X-Frame-Options: ALLOWALL`, CSP `frame-ancestors *`/`http:`/`https:`, `Referrer-Policy: unsafe-url` (`WEAK_REFERRER_POLICY`), and empty `Permissions-Policy`.
+  - **SPF, DKIM, DMARC, CAA:** Strictly parsed `ip4:`/`ip6:` syntax (`INVALID_SPF_IP`), queried non-macro `exists:` for void lookups, parsed DKIM tags instead of substring matching `p=` (and ignored revoked empty `p=`), kept first-occurrence DMARC tags with `DUPLICATE_DMARC_TAG` warnings, and flagged `iodef`-only CAA records (`CAA_NO_ISSUE_TAG`).
+- **MTA-STS Policy Verification:** Added SSRF-guarded `https://mta-sts.<domain>/.well-known/mta-sts.txt` fetch (4 KB body cap) to verify actual `mode` (`enforce`, `testing`, `none`) instead of trusting `_mta-sts` TXT alone.
+- **Cache Single-Flight & Subdomain Allowlist:** Replaced cache sequence `Mutex` with `AtomicU64`, added single-flight coalescing for concurrent scans of the same domain, disabled idle HTTP connection pooling per hop, and matched subdomains in `XRAY_SELF_ALLOWLIST`.
+
 ## [0.1.4] - 2026-12-14
 
 ### Added

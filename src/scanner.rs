@@ -144,7 +144,7 @@ impl<D: DnsLookup> Scanner<D> {
         let (spf_report, dmarc_report, mta_sts_report) = tokio::join!(
             analyze_spf(dns, &domain, &mx_analysis.records),
             analyze_dmarc(dns, &domain, mx_analysis.has_active_mx),
-            analyze_mta_sts(dns, &domain, mx_analysis.has_active_mx),
+            analyze_mta_sts(dns, &domain, mx_analysis.has_active_mx, &self.config),
         );
 
         // Wave 3: Context-aware DKIM probe + SSRF-safe HTTP/TLS probe in parallel.

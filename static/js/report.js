@@ -159,12 +159,15 @@ function renderEmailCard(dns, container) {
         : badge("Not set", "info")
     )
   );
+  const stsText = dns.mtaSts?.found
+    ? dns.mtaSts.policyMode
+      ? `STS (${dns.mtaSts.policyMode})`
+      : "STS (TXT only)"
+    : "no STS";
   list.appendChild(
     kvRow(
       "MTA-STS / TLS-RPT",
-      `${dns.mtaSts?.found ? "STS" : "no STS"} · ${
-        dns.mtaSts?.tlsRptFound ? "RPT" : "no RPT"
-      }`
+      `${stsText} · ${dns.mtaSts?.tlsRptFound ? "RPT" : "no RPT"}`
     )
   );
 

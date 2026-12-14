@@ -17,6 +17,7 @@ export const RFC_BY_ISSUE_CODE = {
   PTR_DEPRECATED: { label: "RFC 7208 §5.5", url: "https://datatracker.ietf.org/doc/html/rfc7208#section-5.5" },
   REDIRECT_IGNORED_WITH_ALL: { label: "RFC 7208 §6.1", url: "https://datatracker.ietf.org/doc/html/rfc7208#section-6.1" },
   UNKNOWN_MECHANISM: { label: "RFC 7208 §4.6.1", url: "https://datatracker.ietf.org/doc/html/rfc7208#section-4.6.1" },
+  INVALID_SPF_IP: { label: "RFC 7208 §5.6", url: "https://datatracker.ietf.org/doc/html/rfc7208#section-5.6" },
 
   // Null MX / Non-sending domains (RFC 7505)
   PARKED_NO_SPF: { label: "RFC 7505", url: "https://datatracker.ietf.org/doc/html/rfc7505" },
@@ -31,14 +32,19 @@ export const RFC_BY_ISSUE_CODE = {
   DMARC_PARTIAL_PCT: { label: "RFC 7489 §6.3", url: "https://datatracker.ietf.org/doc/html/rfc7489#section-6.3" },
   INVALID_DMARC_PCT: { label: "RFC 7489 §6.3", url: "https://datatracker.ietf.org/doc/html/rfc7489#section-6.3" },
   INVALID_DMARC_ALIGNMENT: { label: "RFC 7489 §6.3", url: "https://datatracker.ietf.org/doc/html/rfc7489#section-6.3" },
+  DUPLICATE_DMARC_TAG: { label: "RFC 7489 §6.3", url: "https://datatracker.ietf.org/doc/html/rfc7489#section-6.3" },
 
   // DKIM (RFC 6376)
   M365_MISSING_DKIM: { label: "RFC 6376", url: "https://datatracker.ietf.org/doc/html/rfc6376" },
 
   // Transport DNS (RFC 8659, 8461, 8460)
   NO_CAA_RECORD: { label: "RFC 8659", url: "https://datatracker.ietf.org/doc/html/rfc8659" },
+  CAA_NO_ISSUE_TAG: { label: "RFC 8659 §4", url: "https://datatracker.ietf.org/doc/html/rfc8659#section-4" },
   NO_MTA_STS: { label: "RFC 8461", url: "https://datatracker.ietf.org/doc/html/rfc8461" },
   INVALID_MTA_STS: { label: "RFC 8461", url: "https://datatracker.ietf.org/doc/html/rfc8461" },
+  MTA_STS_TESTING_MODE: { label: "RFC 8461 §3.2", url: "https://datatracker.ietf.org/doc/html/rfc8461#section-3.2" },
+  MTA_STS_NONE_MODE: { label: "RFC 8461 §3.2", url: "https://datatracker.ietf.org/doc/html/rfc8461#section-3.2" },
+  MTA_STS_POLICY_FETCH_FAILED: { label: "RFC 8461 §3.2", url: "https://datatracker.ietf.org/doc/html/rfc8461#section-3.2" },
   NO_TLS_RPT: { label: "RFC 8460", url: "https://datatracker.ietf.org/doc/html/rfc8460" },
   INVALID_TLS_RPT: { label: "RFC 8460", url: "https://datatracker.ietf.org/doc/html/rfc8460" },
 

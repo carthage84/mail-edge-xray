@@ -90,6 +90,8 @@ pub struct MtaStsReport {
     pub found: bool,
     pub id: Option<String>,
     pub raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_mode: Option<String>,
     pub tls_rpt_found: bool,
     pub tls_rpt_raw: Option<String>,
     pub issues: Vec<Issue>,
@@ -206,6 +208,8 @@ pub struct TlsInfo {
     pub san_matches: bool,
     pub protocol: Option<String>,
     pub tls_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_error: Option<String>,
 }
 
 /// Server banner headers that may leak software versions.
@@ -329,6 +333,7 @@ mod tests {
                     found: true,
                     id: Some("20261210".to_owned()),
                     raw: Some("v=STSv1; id=20261210".to_owned()),
+                    policy_mode: Some("enforce".to_owned()),
                     tls_rpt_found: true,
                     tls_rpt_raw: Some("v=TLSRPTv1; rua=mailto:tlsrpt@example.com".to_owned()),
                     issues: vec![],
@@ -349,6 +354,7 @@ mod tests {
                     san_matches: true,
                     protocol: Some("h2".to_owned()),
                     tls_version: Some("TLSv1.3".to_owned()),
+                    verify_error: None,
                 }),
                 server_headers: ServerHeaders {
                     server: Some("nginx".to_owned()),

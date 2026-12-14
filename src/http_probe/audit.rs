@@ -327,17 +327,13 @@ fn audit_redirect_chain(chain: &[RedirectHop], issues: &mut Vec<Issue>) {
 }
 
 fn audit_tls(tls: &TlsInfo, issues: &mut Vec<Issue>) {
+    let is_expired = tls.days_remaining.is_some_and(|d| d <= 0);
+
     if !tls.san_matches {
         issues.push(Issue {
             code: "TLS_SAN_MISMATCH".to_owned(),
             severity: Severity::Error,
             message: "TLS certificate SAN does not match the target hostname.".to_owned(),
-        });
-    } else if !tls.valid {
-        issues.push(Issue {
-            code: "TLS_INVALID".to_owned(),
-            severity: Severity::Error,
-            message: "TLS certificate is not currently valid.".to_owned(),
         });
     }
 
@@ -355,6 +351,19 @@ fn audit_tls(tls: &TlsInfo, issues: &mut Vec<Issue>) {
                 message: format!("TLS certificate expires in {days} days."),
             });
         }
+    }
+
+    if !tls.valid && tls.san_matches && !is_expired {
+        let detail = tls
+            .verify_error
+            .as_deref()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        issues.push(Issue {
+            code: "TLS_INVALID".to_owned(),
+            severity: Severity::Error,
+            message: format!("TLS certificate chain failed verification{detail}."),
+        });
     }
 
     if let Some(ver) = tls.tls_version.as_deref() {
@@ -560,17 +569,30 @@ fn audit_security_headers(
     let hsts_val = first_header(headers, "strict-transport-security").map(str::to_owned);
     let nosniff_val = first_header(headers, "x-content-type-options").map(str::to_owned);
     let xfo_val = first_header(headers, "x-frame-options").map(str::to_owned);
-    let csp_frame_ancestors = headers
+    let valid_xfo = xfo_val.as_deref().is_some_and(is_valid_xfo);
+    let valid_csp_frame_ancestors = headers
         .iter()
         .filter(|(k, _)| k == "content-security-policy")
         .map(|(_, v)| v.as_str())
-        .find(|v| v.to_ascii_lowercase().contains("frame-ancestors"));
-    let referrer_val = first_header(headers, "referrer-policy").map(str::to_owned);
-    let permissions_val = first_header(headers, "permissions-policy").map(str::to_owned);
+        .any(has_effective_csp_frame_ancestors);
+    let referrer_val = first_header(headers, "referrer-policy")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let referrer_is_weak = referrer_val.as_deref().is_some_and(is_weak_referrer_policy);
+    let permissions_val = first_header(headers, "permissions-policy")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
 
-    let frame_present = xfo_val.is_some() || csp_frame_ancestors.is_some();
-    let frame_value =
-        xfo_val.or_else(|| csp_frame_ancestors.map(|_| "CSP frame-ancestors".to_owned()));
+    let frame_present = valid_xfo || valid_csp_frame_ancestors;
+    let frame_value = if valid_xfo {
+        xfo_val.clone()
+    } else if valid_csp_frame_ancestors {
+        Some("CSP frame-ancestors".to_owned())
+    } else {
+        xfo_val.clone()
+    };
 
     if has_http_response {
         match &hsts_val {
@@ -610,16 +632,24 @@ fn audit_security_headers(
             issues.push(Issue {
                 code: "MISSING_FRAME_PROTECTION".to_owned(),
                 severity: Severity::Warn,
-                message: "Missing clickjacking protection (neither X-Frame-Options nor CSP frame-ancestors is set).".to_owned(),
+                message: "Missing effective clickjacking protection (set X-Frame-Options: DENY/SAMEORIGIN or a restrictive CSP frame-ancestors directive).".to_owned(),
             });
         }
 
-        if referrer_val.is_none() {
-            issues.push(Issue {
+        match &referrer_val {
+            None => issues.push(Issue {
                 code: "MISSING_REFERRER_POLICY".to_owned(),
                 severity: Severity::Warn,
                 message: "Missing Referrer-Policy header.".to_owned(),
-            });
+            }),
+            Some(v) if referrer_is_weak => issues.push(Issue {
+                code: "WEAK_REFERRER_POLICY".to_owned(),
+                severity: Severity::Warn,
+                message: format!(
+                    "Referrer-Policy '{v}' leaks full URLs across origins; prefer 'strict-origin-when-cross-origin'."
+                ),
+            }),
+            Some(_) => {}
         }
 
         if permissions_val.is_none() {
@@ -645,7 +675,7 @@ fn audit_security_headers(
             value: frame_value,
         },
         referrer_policy: HeaderCheck {
-            present: referrer_val.is_some(),
+            present: referrer_val.is_some() && !referrer_is_weak,
             value: referrer_val,
         },
         permissions_policy: HeaderCheck {
@@ -653,6 +683,41 @@ fn audit_security_headers(
             value: permissions_val,
         },
     }
+}
+
+fn is_valid_xfo(val: &str) -> bool {
+    let trimmed = val.trim();
+    trimmed.eq_ignore_ascii_case("deny") || trimmed.eq_ignore_ascii_case("sameorigin")
+}
+
+fn has_effective_csp_frame_ancestors(csp: &str) -> bool {
+    for directive in csp.split(';') {
+        let mut tokens = directive.split_whitespace();
+        let Some(name) = tokens.next() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("frame-ancestors") {
+            continue;
+        }
+        let values: Vec<&str> = tokens.collect();
+        if values.is_empty() {
+            return false;
+        }
+        let is_wildcard = values.iter().any(|tok| {
+            *tok == "*" || tok.eq_ignore_ascii_case("http:") || tok.eq_ignore_ascii_case("https:")
+        });
+        if !is_wildcard {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_weak_referrer_policy(val: &str) -> bool {
+    val.split(',')
+        .map(str::trim)
+        .rfind(|s| !s.is_empty())
+        .is_some_and(|effective| effective.eq_ignore_ascii_case("unsafe-url"))
 }
 
 fn detect_origin_leak(
@@ -772,6 +837,7 @@ mod tests {
                 san_matches: true,
                 protocol: Some("h2".to_owned()),
                 tls_version: Some("TLSv1.3".to_owned()),
+                verify_error: None,
             }),
             final_headers: base_headers(),
             ..Default::default()
@@ -824,6 +890,7 @@ mod tests {
                 san_matches: true,
                 protocol: Some("h2".to_owned()),
                 tls_version: Some("TLSv1.3".to_owned()),
+                verify_error: None,
             }),
             final_headers: headers,
             ..Default::default()
@@ -1010,6 +1077,7 @@ mod tests {
                 san_matches: true,
                 protocol: Some("h2".to_owned()),
                 tls_version: Some("TLSv1.2".to_owned()),
+                verify_error: None,
             }),
             ..Default::default()
         };
@@ -1104,6 +1172,52 @@ mod tests {
                 "{code} should mention Shopify: {}",
                 issue.message
             );
+        }
+    }
+
+    #[test]
+    fn rejects_weak_clickjacking_referrer_and_empty_permissions_headers() {
+        let snapshot = RawHttpSnapshot {
+            domain: "weak.test".to_owned(),
+            final_headers: vec![
+                (
+                    "strict-transport-security".to_owned(),
+                    "max-age=31536000".to_owned(),
+                ),
+                ("x-content-type-options".to_owned(), "nosniff".to_owned()),
+                ("x-frame-options".to_owned(), "ALLOWALL".to_owned()),
+                (
+                    "content-security-policy".to_owned(),
+                    "frame-ancestors *".to_owned(),
+                ),
+                ("referrer-policy".to_owned(), "unsafe-url".to_owned()),
+                ("permissions-policy".to_owned(), "   ".to_owned()),
+            ],
+            tls: Some(TlsInfo {
+                valid: false,
+                days_remaining: Some(-3),
+                issuer: Some("Self-Signed".to_owned()),
+                san_matches: true,
+                protocol: Some("h2".to_owned()),
+                tls_version: Some("TLSv1.3".to_owned()),
+                verify_error: Some("certificate expired".to_owned()),
+            }),
+            ..Default::default()
+        };
+
+        let report = audit_http(&snapshot);
+        assert!(!report.security_headers.frame_protection.present);
+        assert!(!report.security_headers.referrer_policy.present);
+        assert!(!report.security_headers.permissions_policy.present);
+
+        let codes: Vec<&str> = report.issues.iter().map(|i| i.code.as_str()).collect();
+        for expected in [
+            "MISSING_FRAME_PROTECTION",
+            "WEAK_REFERRER_POLICY",
+            "MISSING_PERMISSIONS_POLICY",
+            "TLS_EXPIRED",
+        ] {
+            assert!(codes.contains(&expected), "missing {expected} in {codes:?}");
         }
     }
 }

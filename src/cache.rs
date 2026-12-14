@@ -24,11 +24,14 @@ pub enum PermitError {
     Closed,
 }
 
+type InFlightSender = broadcast::Sender<Result<ScanReport, String>>;
+type InFlightMap = Arc<Mutex<HashMap<String, InFlightSender>>>;
+
 /// RAII guard that removes the in-flight entry if dropped before completion (cancel-safe).
 pub struct InFlightGuard {
     domain: String,
-    in_flight: Arc<Mutex<HashMap<String, broadcast::Sender<Result<ScanReport, String>>>>>,
-    sender: Option<broadcast::Sender<Result<ScanReport, String>>>,
+    in_flight: InFlightMap,
+    sender: Option<InFlightSender>,
 }
 
 impl InFlightGuard {
@@ -67,7 +70,7 @@ pub struct ScanCache {
     ttl: Duration,
     entries: Mutex<HashMap<String, CacheEntry>>,
     access_seq: AtomicU64,
-    in_flight: Arc<Mutex<HashMap<String, broadcast::Sender<Result<ScanReport, String>>>>>,
+    in_flight: InFlightMap,
     semaphore: Arc<Semaphore>,
 }
 
@@ -249,6 +252,7 @@ mod tests {
                     found: false,
                     id: None,
                     raw: None,
+                    policy_mode: None,
                     tls_rpt_found: false,
                     tls_rpt_raw: None,
                     issues: vec![],

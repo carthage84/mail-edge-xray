@@ -1,37 +1,72 @@
 //! Passive DNS transport security checks: CAA, MTA-STS, and SMTP TLS-RPT.
 
 use crate::dns::{DnsError, DnsLookup};
+use crate::domain::parent_domains_up_to_org;
 use crate::model::{CaaReport, Issue, MtaStsReport, Severity};
 
-/// Audits CAA (Certificate Authority Authorization) records for `domain`.
+/// Audits CAA (Certificate Authority Authorization) records for `domain`, climbing up to the organizational domain per RFC 8659 §3.
 pub async fn analyze_caa<D: DnsLookup + ?Sized>(dns: &D, domain: &str) -> CaaReport {
     let domain_lower = domain.to_ascii_lowercase();
     match dns.caa(&domain_lower).await {
-        Ok(records) if !records.is_empty() => CaaReport {
-            found: true,
-            records,
-            issues: Vec::new(),
-        },
-        Ok(_) | Err(DnsError::NxDomain | DnsError::NoData) => CaaReport {
-            found: false,
-            records: Vec::new(),
-            issues: vec![Issue {
-                code: "NO_CAA_RECORD".to_owned(),
-                severity: Severity::Info,
-                message:
-                    "No CAA record found; any trusted CA can issue certificates for this domain."
-                        .to_owned(),
-            }],
-        },
-        Err(DnsError::LookupFailed(msg)) => CaaReport {
-            found: false,
-            records: Vec::new(),
-            issues: vec![Issue {
-                code: "CAA_LOOKUP_FAILED".to_owned(),
-                severity: Severity::Warn,
-                message: format!("Failed to query CAA records for {domain_lower}: {msg}"),
-            }],
-        },
+        Ok(records) if !records.is_empty() => {
+            return CaaReport {
+                found: true,
+                records,
+                inherited_from: None,
+                issues: Vec::new(),
+            };
+        }
+        Ok(_) | Err(DnsError::NxDomain | DnsError::NoData) => {}
+        Err(DnsError::LookupFailed(msg)) => {
+            return CaaReport {
+                found: false,
+                records: Vec::new(),
+                inherited_from: None,
+                issues: vec![Issue {
+                    code: "CAA_LOOKUP_FAILED".to_owned(),
+                    severity: Severity::Warn,
+                    message: format!("Failed to query CAA records for {domain_lower}: {msg}"),
+                }],
+            };
+        }
+    }
+
+    for parent in parent_domains_up_to_org(&domain_lower) {
+        match dns.caa(&parent).await {
+            Ok(records) if !records.is_empty() => {
+                return CaaReport {
+                    found: true,
+                    records,
+                    inherited_from: Some(parent),
+                    issues: Vec::new(),
+                };
+            }
+            Ok(_) | Err(DnsError::NxDomain | DnsError::NoData) => continue,
+            Err(DnsError::LookupFailed(msg)) => {
+                return CaaReport {
+                    found: false,
+                    records: Vec::new(),
+                    inherited_from: None,
+                    issues: vec![Issue {
+                        code: "CAA_LOOKUP_FAILED".to_owned(),
+                        severity: Severity::Warn,
+                        message: format!("Failed to query parent CAA records for {parent}: {msg}"),
+                    }],
+                };
+            }
+        }
+    }
+
+    CaaReport {
+        found: false,
+        records: Vec::new(),
+        inherited_from: None,
+        issues: vec![Issue {
+            code: "NO_CAA_RECORD".to_owned(),
+            severity: Severity::Info,
+            message: "No CAA record found; any trusted CA can issue certificates for this domain."
+                .to_owned(),
+        }],
     }
 }
 
@@ -169,8 +204,25 @@ mod tests {
         let missing = analyze_caa(&dns, "other.com").await;
         assert!(!missing.found);
         assert!(missing.records.is_empty());
+        assert!(missing.inherited_from.is_none());
         assert_eq!(missing.issues[0].code, "NO_CAA_RECORD");
         assert_eq!(missing.issues[0].severity, Severity::Info);
+    }
+
+    #[tokio::test]
+    async fn caa_inherits_from_parent_up_to_org_domain_and_stops_before_public_suffix() {
+        let dns = MockDns::new()
+            .with_caa("example.co.uk", vec!["0 issue \"letsencrypt.org\""])
+            .with_caa("co.uk", vec!["0 issue \"wrong.example\""]);
+
+        let sub = analyze_caa(&dns, "a.b.example.co.uk").await;
+        assert!(sub.found);
+        assert_eq!(sub.inherited_from.as_deref(), Some("example.co.uk"));
+        assert!(sub.issues.is_empty());
+
+        let unrelated = analyze_caa(&dns, "unrelated.co.uk").await;
+        assert!(!unrelated.found);
+        assert!(unrelated.inherited_from.is_none());
     }
 
     #[tokio::test]

@@ -78,6 +78,8 @@ pub struct DnsReport {
 pub struct CaaReport {
     pub found: bool,
     pub records: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_from: Option<String>,
     pub issues: Vec<Issue>,
 }
 
@@ -145,6 +147,8 @@ pub struct DmarcReport {
     pub records_found: usize,
     pub raw: Option<String>,
     pub tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_from: Option<String>,
     pub issues: Vec<Issue>,
 }
 
@@ -302,6 +306,7 @@ mod tests {
                     records_found: 1,
                     raw: Some("v=DMARC1; p=quarantine".to_owned()),
                     tags: BTreeMap::from([("p".to_owned(), "quarantine".to_owned())]),
+                    inherited_from: None,
                     issues: vec![],
                 },
                 dkim: DkimReport {
@@ -317,6 +322,7 @@ mod tests {
                 caa: CaaReport {
                     found: true,
                     records: vec!["0 issue \"letsencrypt.org\"".to_owned()],
+                    inherited_from: None,
                     issues: vec![],
                 },
                 mta_sts: MtaStsReport {

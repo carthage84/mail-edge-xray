@@ -5,6 +5,16 @@ All notable changes to **Mail & Edge X-Ray** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-14
+
+### Added
+- **DMARC & CAA Subdomain Inheritance:** Added Mozilla Public Suffix List (`psl`) lookup to support RFC 7489 §6.6.3 organizational-domain DMARC fallback (respecting `sp=` over `p=`) and RFC 8659 §3 CAA tree climbing, surfacing `inheritedFrom` in JSON, Markdown, and the web UI.
+- **UI Input & Proxy Resilience:** Added client-side URL sanitization (`static/js/input.js`) so pasted URLs with schemes, userinfo, paths, or ports normalize cleanly before hitting `/api/scan`, graceful handling of HTTP `429` and non-JSON proxy responses, and `?v={{VERSION}}` asset cache-busting in `static/index.html`.
+
+### Fixed
+- **DNS UDP Truncation & TCP Fallback:** Enabled `edns0`, `try_tcp_on_error`, `num_concurrent_reqs = 1`, and an explicit TCP-only fallback resolver in `HickoryDns` so large TXT/SPF RRsets (e.g. `github.com`, `stripe.com`, `cloudflare.com`, `microsoft.com`) never fail with truncated UDP responses.
+- **HTTP Probe `HEAD -> GET` Fallback:** Extended `send_header_only_request` to retry with header-only `GET` when plain-HTTP `HEAD` returns `2xx` (without redirecting) or fails with a transport error, eliminating false `NO_HTTPS_REDIRECT` findings on Apache/WAF setups.
+
 ## [0.1.3] - 2026-12-11
 
 ### Added

@@ -118,13 +118,12 @@ async fn send_header_only_request(
         .send()
         .await;
 
-    // Only allow GET fallback when there is no query string and either we are probing `/`
-    // or redirecting within the same organizational domain (prevents third-party GET abuse).
-    let same_org_or_root = url.path() == "/"
-        || organizational_domain(host).is_some_and(|h_org| {
-            organizational_domain(origin_domain).is_some_and(|o_org| h_org == o_org)
-        });
-    let get_fallback_allowed = url.query().is_none() && same_org_or_root;
+    // Only allow GET fallback on query-free `/` within the same organizational domain
+    // (prevents third-party GETs and non-root path GETs like `/logout`).
+    let same_org = organizational_domain(host).is_some_and(|h_org| {
+        organizational_domain(origin_domain).is_some_and(|o_org| h_org == o_org)
+    });
+    let get_fallback_allowed = url.path() == "/" && url.query().is_none() && same_org;
 
     let should_fallback_get = get_fallback_allowed
         && match &head_res {
@@ -608,5 +607,24 @@ mod tests {
         .expect("405 HEAD should fall back to GET");
         assert_eq!(status_405, 200);
         assert_eq!(server_405.await.unwrap(), vec!["HEAD", "GET"]);
+
+        // Case 3: non-root path or foreign domain must NOT trigger GET fallback.
+        let (port_no_fb, server_no_fb) = spawn_mock_http_server(vec![Some(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )])
+        .await;
+        let url_logout = Url::parse(&format!("http://example.test:{port_no_fb}/logout")).unwrap();
+        let (status_logout, _) = send_header_only_request(
+            &url_logout,
+            "example.test",
+            "example.test",
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port_no_fb,
+            &AppConfig::default(),
+        )
+        .await
+        .expect("HEAD 200 on /logout stays HEAD");
+        assert_eq!(status_logout, 200);
+        assert_eq!(server_no_fb.await.unwrap(), vec!["HEAD"]);
     }
 }

@@ -255,7 +255,7 @@ fn extract_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> IpAddr {
         if let Some(ip) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.split(',').next_back())
             .and_then(|s| s.trim().parse::<IpAddr>().ok())
         {
             return ip;
@@ -805,5 +805,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 5. X-Forwarded-For uses rightmost proxy-appended IP only when peer is loopback.
+        let mut xff_headers = HeaderMap::new();
+        xff_headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("203.0.113.9, 198.51.100.7"),
+        );
+        assert_eq!(
+            extract_client_ip(&xff_headers, Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+            "198.51.100.7".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            extract_client_ip(&xff_headers, Some("198.51.100.42".parse().unwrap())),
+            "198.51.100.42".parse::<IpAddr>().unwrap()
+        );
     }
 }

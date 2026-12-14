@@ -1,17 +1,89 @@
 //! Pinned-IP TLS handshake and X.509 certificate inspector.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
-use rustls::pki_types::ServerName;
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::model::TlsInfo;
+
+static SHARED_CRYPTO_PROVIDER: LazyLock<Arc<CryptoProvider>> =
+    LazyLock::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+
+static SHARED_WEBPKI_VERIFIER: LazyLock<Arc<WebPkiServerVerifier>> = LazyLock::new(|| {
+    let root_store = Arc::new(rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    });
+    WebPkiServerVerifier::builder_with_provider(root_store, SHARED_CRYPTO_PROVIDER.clone())
+        .build()
+        .expect("valid bundled webpki root store")
+});
+
+/// Wraps `WebPkiServerVerifier` to record real chain verification results while still letting
+/// passive certificate inspection complete on expired, self-signed, or SAN-mismatched servers.
+///
+/// Safety: ONLY used on sockets that are closed immediately after reading `peer_certificates()`;
+/// no application data or credentials are ever sent over this connection.
+#[derive(Debug)]
+struct InspectingCertVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    verify_error: Arc<Mutex<Option<String>>>,
+}
+
+impl ServerCertVerifier for InspectingCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        if let Err(err) = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            let mut slot = self.verify_error.lock().expect("tls verify mutex poisoned");
+            *slot = Some(err.to_string());
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
 
 /// Connects directly to `pinned_ip:port` using SNI `domain` and inspects the peer certificate.
 pub async fn probe_tls(
@@ -27,14 +99,17 @@ pub async fn probe_tls(
         .map_err(|_| format!("TLS TCP connect to {addr} timed out"))?
         .map_err(|e| format!("TLS TCP connect to {addr} failed: {e}"))?;
 
-    let root_store = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+    let verify_error = Arc::new(Mutex::new(None));
+    let verifier = Arc::new(InspectingCertVerifier {
+        inner: SHARED_WEBPKI_VERIFIER.clone(),
+        verify_error: verify_error.clone(),
+    });
+
+    let mut config = rustls::ClientConfig::builder_with_provider(SHARED_CRYPTO_PROVIDER.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("failed to configure TLS versions: {e}"))?
-        .with_root_certificates(root_store)
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
@@ -74,7 +149,11 @@ pub async fn probe_tls(
 
     let issuer = extract_issuer(&cert);
     let san_matches = check_san_matches(&cert, domain);
-    let valid = cert.validity().is_valid() && san_matches;
+    let recorded_verify_error = verify_error
+        .lock()
+        .expect("tls verify mutex poisoned")
+        .clone();
+    let valid = recorded_verify_error.is_none() && cert.validity().is_valid() && san_matches;
 
     Ok(TlsInfo {
         valid,
@@ -83,6 +162,7 @@ pub async fn probe_tls(
         san_matches,
         protocol,
         tls_version,
+        verify_error: recorded_verify_error,
     })
 }
 

@@ -180,8 +180,36 @@ pub async fn probe_dkim<D: DnsLookup + ?Sized>(
 }
 
 fn looks_like_dkim_txt(record: &str) -> bool {
-    let lower = record.to_ascii_lowercase();
-    lower.contains("v=dkim1") || lower.contains("p=")
+    let mut saw_invalid_version = false;
+    let mut has_non_empty_p = false;
+
+    for segment in record.split(';') {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        match key.as_str() {
+            "v" => {
+                if !val.eq_ignore_ascii_case("dkim1") {
+                    saw_invalid_version = true;
+                }
+            }
+            "p" => {
+                // RFC 6376 §3.6.1: an empty `p=` tag explicitly marks a revoked key.
+                if !val.is_empty() {
+                    has_non_empty_p = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    !saw_invalid_version && has_non_empty_p
 }
 
 #[cfg(test)]
@@ -261,14 +289,25 @@ mod tests {
 
     #[tokio::test]
     async fn ignores_non_dkim_txt_records() {
-        let dns = MockDns::new().with_txt(
-            "default._domainkey.example.com",
-            vec!["some random txt verification string"],
-        );
+        let dns = MockDns::new()
+            .with_txt(
+                "default._domainkey.example.com",
+                vec!["some random txt verification string"],
+            )
+            .with_txt(
+                "s1._domainkey.example.com",
+                vec!["help=1; http=example.com"],
+            )
+            .with_txt("s2._domainkey.example.com", vec!["v=DKIM1; k=rsa; p="]);
         let res = probe_dkim(&dns, "example.com", "Self-hosted / Other", true, &[]).await;
-        let def = res.probed.iter().find(|r| r.selector == "default").unwrap();
-        assert!(!def.found);
-        assert!(def.record_type.is_none());
+        for sel in ["default", "s1", "s2"] {
+            let item = res.probed.iter().find(|r| r.selector == sel).unwrap();
+            assert!(
+                !item.found,
+                "{sel} must not be treated as an active DKIM key"
+            );
+            assert!(item.record_type.is_none());
+        }
     }
 
     #[tokio::test]

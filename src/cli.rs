@@ -196,13 +196,16 @@ pub fn format_markdown(report: &ScanReport) -> String {
             "none".to_owned()
         }
     ));
+    let sts_label = if report.dns.mta_sts.found {
+        match report.dns.mta_sts.policy_mode.as_deref() {
+            Some(mode) => format!("yes ({mode})"),
+            None => "TXT only".to_owned(),
+        }
+    } else {
+        "no".to_owned()
+    };
     out.push_str(&format!(
-        "- **MTA-STS / TLS-RPT:** {} / {}\n\n",
-        if report.dns.mta_sts.found {
-            "yes"
-        } else {
-            "no"
-        },
+        "- **MTA-STS / TLS-RPT:** {sts_label} / {}\n\n",
         if report.dns.mta_sts.tls_rpt_found {
             "yes"
         } else {
@@ -404,6 +407,7 @@ mod tests {
                     found: false,
                     id: None,
                     raw: None,
+                    policy_mode: None,
                     tls_rpt_found: false,
                     tls_rpt_raw: None,
                     issues: vec![],

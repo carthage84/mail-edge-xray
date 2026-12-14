@@ -107,24 +107,37 @@ async fn send_header_only_request(
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
-    let mut resp = client
-        .head(url.clone())
-        .send()
-        .await
-        .map_err(|e| format!("HTTP HEAD failed for '{url}': {e}"))?;
+    let head_res = client.head(url.clone()).send().await;
 
-    let status = resp.status();
-    if matches!(
-        status,
-        StatusCode::METHOD_NOT_ALLOWED | StatusCode::FORBIDDEN | StatusCode::NOT_IMPLEMENTED
-    ) {
-        // Fallback to GET and drop the response immediately without reading the body stream.
-        resp = client
-            .get(url.clone())
-            .send()
-            .await
-            .map_err(|e| format!("HTTP GET fallback failed for '{url}': {e}"))?;
-    }
+    let should_fallback_get = match &head_res {
+        Err(_) => true,
+        Ok(resp) => {
+            let status = resp.status();
+            matches!(
+                status,
+                StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::FORBIDDEN
+                    | StatusCode::NOT_IMPLEMENTED
+            ) || (url.scheme() == "http" && status.is_success())
+        }
+    };
+
+    let resp = if should_fallback_get {
+        // Fallback to GET and drop the response immediately after reading status/headers without reading the body stream.
+        match client.get(url.clone()).send().await {
+            Ok(get_resp) => get_resp,
+            Err(get_err) => match head_res {
+                Ok(head_resp) => head_resp,
+                Err(head_err) => {
+                    return Err(format!(
+                        "HTTP HEAD failed for '{url}': {head_err}; GET fallback failed: {get_err}"
+                    ));
+                }
+            },
+        }
+    } else {
+        head_res.expect("head_res checked Ok above")
+    };
 
     let final_status = resp.status().as_u16();
     let headers = resp
@@ -436,5 +449,110 @@ mod tests {
                 .iter()
                 .any(|i| i.code == "SSRF_BLOCKED" && i.severity == Severity::Error)
         );
+    }
+
+    async fn spawn_mock_http_server(
+        responses: Vec<Option<&'static str>>,
+    ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            for raw_resp in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some(method) = req.split_whitespace().next() {
+                    methods.push(method.to_owned());
+                }
+                if let Some(resp_bytes) = raw_resp {
+                    let _ = stream.write_all(resp_bytes.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+            methods
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn head_200_on_plain_http_falls_back_to_get_redirect() {
+        let (port, server) = spawn_mock_http_server(vec![
+            Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            Some(
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: https://example.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        ])
+        .await;
+
+        let url = Url::parse(&format!("http://example.test:{port}/")).unwrap();
+        let (status, headers) = send_header_only_request(
+            &url,
+            "example.test",
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+            &AppConfig::default(),
+        )
+        .await
+        .expect("HEAD 200 should fall back to GET 301");
+
+        assert_eq!(status, 301);
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(k, _)| k == "location")
+                .map(|(_, v)| v.as_str()),
+            Some("https://example.test/")
+        );
+        assert_eq!(server.await.unwrap(), vec!["HEAD", "GET"]);
+    }
+
+    #[tokio::test]
+    async fn head_connection_error_and_405_fall_back_to_get() {
+        // Case 1: server drops TCP connection on HEAD, then returns 301 on GET.
+        let (port_drop, server_drop) = spawn_mock_http_server(vec![
+            None,
+            Some(
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: https://drop.test/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        ])
+        .await;
+        let url_drop = Url::parse(&format!("http://drop.test:{port_drop}/")).unwrap();
+        let (status_drop, _) = send_header_only_request(
+            &url_drop,
+            "drop.test",
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port_drop,
+            &AppConfig::default(),
+        )
+        .await
+        .expect("dropped HEAD should fall back to GET");
+        assert_eq!(status_drop, 301);
+        assert_eq!(server_drop.await.unwrap(), vec!["HEAD", "GET"]);
+
+        // Case 2: server returns 405 on HEAD, then 200 on GET.
+        let (port_405, server_405) = spawn_mock_http_server(vec![
+            Some(
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            Some("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"),
+        ])
+        .await;
+        let url_405 = Url::parse(&format!("http://m405.test:{port_405}/")).unwrap();
+        let (status_405, _) = send_header_only_request(
+            &url_405,
+            "m405.test",
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port_405,
+            &AppConfig::default(),
+        )
+        .await
+        .expect("405 HEAD should fall back to GET");
+        assert_eq!(status_405, 200);
+        assert_eq!(server_405.await.unwrap(), vec!["HEAD", "GET"]);
     }
 }

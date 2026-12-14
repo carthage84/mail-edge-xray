@@ -285,7 +285,16 @@ fn eval_node<'a, D: DnsLookup + ?Sized>(
                 continue;
             }
 
-            if strip_prefix_ignore_ascii_case(body, "ip4:").is_some() {
+            if let Some(ip_arg) = strip_prefix_ignore_ascii_case(body, "ip4:") {
+                if !is_valid_spf_ip4(ip_arg) {
+                    node_issues.push(Issue {
+                        code: "INVALID_SPF_IP".to_owned(),
+                        severity: Severity::Error,
+                        message: format!(
+                            "Malformed ip4 mechanism '{token}' in {domain_lower} causes SPF PermError (RFC 7208 §5.6)."
+                        ),
+                    });
+                }
                 mechanisms.push(SpfMechanism {
                     raw: token.to_owned(),
                     mech_type: "ip4".to_owned(),
@@ -295,7 +304,16 @@ fn eval_node<'a, D: DnsLookup + ?Sized>(
                 continue;
             }
 
-            if strip_prefix_ignore_ascii_case(body, "ip6:").is_some() {
+            if let Some(ip_arg) = strip_prefix_ignore_ascii_case(body, "ip6:") {
+                if !is_valid_spf_ip6(ip_arg) {
+                    node_issues.push(Issue {
+                        code: "INVALID_SPF_IP".to_owned(),
+                        severity: Severity::Error,
+                        message: format!(
+                            "Malformed ip6 mechanism '{token}' in {domain_lower} causes SPF PermError (RFC 7208 §5.6)."
+                        ),
+                    });
+                }
                 mechanisms.push(SpfMechanism {
                     raw: token.to_owned(),
                     mech_type: "ip6".to_owned(),
@@ -346,12 +364,22 @@ fn eval_node<'a, D: DnsLookup + ?Sized>(
 
                 let target = extract_domain_arg(body, "a", &domain_lower);
                 if !has_spf_macro(&target) && ctx.queries_used < MAX_TOTAL_DNS_QUERIES {
-                    ctx.queries_used += 1;
-                    if matches!(
-                        dns.ips(&target).await,
-                        Err(DnsError::NxDomain | DnsError::NoData)
-                    ) {
-                        ctx.void_lookups += 1;
+                    if let Err(reason) = validate_spf_target(&target) {
+                        node_issues.push(Issue {
+                            code: "SPF_DISALLOWED_TARGET".to_owned(),
+                            severity: Severity::Warn,
+                            message: format!(
+                                "Skipped SPF target '{target}' in {domain_lower}: {reason}."
+                            ),
+                        });
+                    } else {
+                        ctx.queries_used += 1;
+                        if matches!(
+                            dns.ips(&target).await,
+                            Err(DnsError::NxDomain | DnsError::NoData)
+                        ) {
+                            ctx.void_lookups += 1;
+                        }
                     }
                 }
                 continue;
@@ -372,12 +400,22 @@ fn eval_node<'a, D: DnsLookup + ?Sized>(
 
                 let target = extract_domain_arg(body, "mx", &domain_lower);
                 if !has_spf_macro(&target) && ctx.queries_used < MAX_TOTAL_DNS_QUERIES {
-                    ctx.queries_used += 1;
-                    if matches!(
-                        dns.mx(&target).await,
-                        Err(DnsError::NxDomain | DnsError::NoData)
-                    ) {
-                        ctx.void_lookups += 1;
+                    if let Err(reason) = validate_spf_target(&target) {
+                        node_issues.push(Issue {
+                            code: "SPF_DISALLOWED_TARGET".to_owned(),
+                            severity: Severity::Warn,
+                            message: format!(
+                                "Skipped SPF target '{target}' in {domain_lower}: {reason}."
+                            ),
+                        });
+                    } else {
+                        ctx.queries_used += 1;
+                        if matches!(
+                            dns.mx(&target).await,
+                            Err(DnsError::NxDomain | DnsError::NoData)
+                        ) {
+                            ctx.void_lookups += 1;
+                        }
                     }
                 }
                 continue;
@@ -404,7 +442,7 @@ fn eval_node<'a, D: DnsLookup + ?Sized>(
                 continue;
             }
 
-            if strip_prefix_ignore_ascii_case(body, "exists:").is_some() {
+            if let Some(exists_target) = strip_prefix_ignore_ascii_case(body, "exists:") {
                 ctx.total_lookups += 1;
                 own_cost += 1;
                 mechanisms.push(SpfMechanism {
@@ -413,6 +451,29 @@ fn eval_node<'a, D: DnsLookup + ?Sized>(
                     cost: 1,
                     unreachable: false,
                 });
+                let target = exists_target.trim().to_ascii_lowercase();
+                if !target.is_empty()
+                    && !has_spf_macro(&target)
+                    && ctx.queries_used < MAX_TOTAL_DNS_QUERIES
+                {
+                    if let Err(reason) = validate_spf_target(&target) {
+                        node_issues.push(Issue {
+                            code: "SPF_DISALLOWED_TARGET".to_owned(),
+                            severity: Severity::Warn,
+                            message: format!(
+                                "Skipped SPF exists target '{target}' in {domain_lower}: {reason}."
+                            ),
+                        });
+                    } else {
+                        ctx.queries_used += 1;
+                        if matches!(
+                            dns.ips(&target).await,
+                            Err(DnsError::NxDomain | DnsError::NoData)
+                        ) {
+                            ctx.void_lookups += 1;
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -501,6 +562,15 @@ async fn eval_target_branch<D: DnsLookup + ?Sized>(
             message: format!(
                 "SPF target '{target_lower}' uses macros and cannot be expanded statically."
             ),
+        });
+        return None;
+    }
+
+    if let Err(reason) = validate_spf_target(&target_lower) {
+        parent_issues.push(Issue {
+            code: "SPF_DISALLOWED_TARGET".to_owned(),
+            severity: Severity::Warn,
+            message: format!("Skipped SPF target '{target_lower}': {reason}."),
         });
         return None;
     }
@@ -710,6 +780,89 @@ fn extract_domain_arg(body: &str, keyword: &str, current_domain: &str) -> String
 
 fn has_spf_macro(value: &str) -> bool {
     value.contains("%{")
+}
+
+fn is_valid_spf_ip4(arg: &str) -> bool {
+    let (addr_part, prefix_part) = match arg.split_once('/') {
+        Some((ip, p)) => (ip, Some(p)),
+        None => (arg, None),
+    };
+    if addr_part.parse::<std::net::Ipv4Addr>().is_err() {
+        return false;
+    }
+    match prefix_part {
+        None => true,
+        Some(p) => !p.is_empty() && p.parse::<u8>().is_ok_and(|n| n <= 32),
+    }
+}
+
+fn is_valid_spf_ip6(arg: &str) -> bool {
+    let (addr_part, prefix_part) = match arg.split_once('/') {
+        Some((ip, p)) => (ip, Some(p)),
+        None => (arg, None),
+    };
+    if addr_part.parse::<std::net::Ipv6Addr>().is_err() {
+        return false;
+    }
+    match prefix_part {
+        None => true,
+        Some(p) => !p.is_empty() && p.parse::<u8>().is_ok_and(|n| n <= 128),
+    }
+}
+
+/// Validates an SPF lookup target domain, permitting `_`-prefixed DNS labels (e.g. `_spf.google.com`)
+/// while blocking internal/private TLDs (`.internal`, `.local`, `.corp`, `.lan`, `.arpa`, etc.).
+fn validate_spf_target(target: &str) -> Result<(), &'static str> {
+    const INTERNAL_TLDS: &[&str] = &[
+        "local",
+        "localhost",
+        "internal",
+        "lan",
+        "arpa",
+        "home",
+        "corp",
+        "localdomain",
+        "invalid",
+    ];
+    let trimmed = target.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err("invalid target length");
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return Err("IP literals are not valid SPF domain targets");
+    }
+    if trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.contains('@')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err("invalid characters in SPF target domain");
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2 {
+        return Err("target must be a fully qualified domain name");
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err("malformed DNS label");
+        }
+    }
+    let tld = labels[labels.len() - 1].to_ascii_lowercase();
+    if tld.len() < 2 || tld.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid TLD");
+    }
+    if INTERNAL_TLDS.contains(&tld.as_str()) {
+        return Err("internal or private TLD is not allowed");
+    }
+    Ok(())
 }
 
 fn collect_node_issues(node: &SpfNode, out: &mut Vec<Issue>) {
@@ -1149,6 +1302,51 @@ mod tests {
             r3.issues
                 .iter()
                 .any(|i| i.code == "PLUS_ALL" && i.severity == Severity::Error)
+        );
+    }
+
+    #[tokio::test]
+    async fn validates_ip4_ip6_syntax_blocks_internal_targets_and_counts_exists_void() {
+        let dns = MockDns::new()
+            .with_txt(
+                "example.com",
+                vec![
+                    "v=spf1 ip4:not-an-ip ip6:2001:db8::/129 include:secret.internal exists:void1.test exists:void2.test exists:void3.test ~all",
+                ],
+            )
+            .with_txt("secret.internal", vec!["v=spf1 ip4:10.0.0.1 -all"]);
+
+        let report = analyze_spf(&dns, "example.com", &[mx("mx.example.com")]).await;
+        assert_eq!(
+            report
+                .issues
+                .iter()
+                .filter(|i| i.code == "INVALID_SPF_IP" && i.severity == Severity::Error)
+                .count(),
+            2
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == "SPF_DISALLOWED_TARGET" && i.severity == Severity::Warn)
+        );
+        assert!(
+            !report
+                .tree
+                .as_ref()
+                .unwrap()
+                .children
+                .iter()
+                .any(|c| c.domain == "secret.internal"),
+            "internal TLD must never be queried or returned in SPF tree"
+        );
+        assert_eq!(report.void_lookups, 3);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == "VOID_LOOKUP_LIMIT_EXCEEDED" && i.severity == Severity::Error)
         );
     }
 }

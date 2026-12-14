@@ -72,9 +72,11 @@ pub fn check_ip(
     }
 
     if blocked_ips.contains(&ip) {
-        let allowed = self_allowlist
-            .iter()
-            .any(|entry| entry.eq_ignore_ascii_case(domain));
+        let domain_lower = domain.trim_end_matches('.').to_ascii_lowercase();
+        let allowed = self_allowlist.iter().any(|entry| {
+            let allow_lower = entry.trim_end_matches('.').to_ascii_lowercase();
+            domain_lower == allow_lower || domain_lower.ends_with(&format!(".{allow_lower}"))
+        });
         if !allowed {
             return Err(IpRejectReason::ExplicitlyBlocked);
         }
@@ -321,6 +323,24 @@ mod tests {
                 &allowlist
             ),
             Ok(())
+        );
+        assert_eq!(
+            check_ip(
+                ip("93.184.216.34"),
+                "www.badtrip.software",
+                &blocked,
+                &allowlist
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_ip(
+                ip("93.184.216.34"),
+                "notbadtrip.software",
+                &blocked,
+                &allowlist
+            ),
+            Err(IpRejectReason::ExplicitlyBlocked)
         );
     }
 

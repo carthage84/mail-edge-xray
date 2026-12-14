@@ -44,6 +44,7 @@ pub struct AppConfig {
     pub scan_timeout_secs: u64,
     pub connect_timeout_secs: u64,
     pub request_timeout_secs: u64,
+    pub rate_limit_per_min: u32,
 }
 
 impl Default for AppConfig {
@@ -62,6 +63,7 @@ impl Default for AppConfig {
             scan_timeout_secs: 10,
             connect_timeout_secs: 3,
             request_timeout_secs: 5,
+            rate_limit_per_min: 30,
         }
     }
 }
@@ -143,6 +145,10 @@ impl AppConfig {
             cfg.request_timeout_secs = parse_nonzero_u64("XRAY_REQUEST_TIMEOUT_SECS", raw)?;
         }
 
+        if let Some(raw) = non_empty(&lookup("XRAY_RATE_LIMIT_PER_MIN")) {
+            cfg.rate_limit_per_min = parse_u32("XRAY_RATE_LIMIT_PER_MIN", raw)?;
+        }
+
         Ok(cfg)
     }
 }
@@ -153,6 +159,14 @@ fn non_empty(val: &Option<String>) -> Option<&str> {
 
 fn parse_csv(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(',').map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn parse_u32(var: &'static str, raw: &str) -> Result<u32, ConfigError> {
+    raw.parse::<u32>().map_err(|e| ConfigError::InvalidNumber {
+        var,
+        value: raw.to_owned(),
+        reason: e.to_string(),
+    })
 }
 
 fn parse_u64(var: &'static str, raw: &str) -> Result<u64, ConfigError> {
@@ -220,6 +234,7 @@ mod tests {
             ("XRAY_SCAN_TIMEOUT_SECS", "15"),
             ("XRAY_CONNECT_TIMEOUT_SECS", "4"),
             ("XRAY_REQUEST_TIMEOUT_SECS", "6"),
+            ("XRAY_RATE_LIMIT_PER_MIN", "60"),
         ]);
 
         let cfg = AppConfig::from_lookup(lookup_from(&map)).expect("valid overrides");
@@ -245,6 +260,7 @@ mod tests {
         assert_eq!(cfg.scan_timeout_secs, 15);
         assert_eq!(cfg.connect_timeout_secs, 4);
         assert_eq!(cfg.request_timeout_secs, 6);
+        assert_eq!(cfg.rate_limit_per_min, 60);
     }
 
     #[test]

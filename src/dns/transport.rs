@@ -1,20 +1,25 @@
-//! Passive DNS transport security checks: CAA, MTA-STS, and SMTP TLS-RPT.
+//! Passive DNS transport security checks: CAA, MTA-STS (TXT + policy file), and SMTP TLS-RPT.
 
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use reqwest::redirect::Policy;
+
+use crate::config::AppConfig;
 use crate::dns::{DnsError, DnsLookup};
 use crate::domain::parent_domains_up_to_org;
+use crate::http_probe::{PROBE_HEADER_NAME, PROBE_HEADER_VALUE, USER_AGENT};
 use crate::model::{CaaReport, Issue, MtaStsReport, Severity};
+use crate::net_guard::validate_resolved_ips;
+
+const MAX_MTA_STS_POLICY_BYTES: usize = 4096;
 
 /// Audits CAA (Certificate Authority Authorization) records for `domain`, climbing up to the organizational domain per RFC 8659 §3.
 pub async fn analyze_caa<D: DnsLookup + ?Sized>(dns: &D, domain: &str) -> CaaReport {
     let domain_lower = domain.to_ascii_lowercase();
     match dns.caa(&domain_lower).await {
         Ok(records) if !records.is_empty() => {
-            return CaaReport {
-                found: true,
-                records,
-                inherited_from: None,
-                issues: Vec::new(),
-            };
+            return build_caa_report(records, None);
         }
         Ok(_) | Err(DnsError::NxDomain | DnsError::NoData) => {}
         Err(DnsError::LookupFailed(msg)) => {
@@ -34,12 +39,7 @@ pub async fn analyze_caa<D: DnsLookup + ?Sized>(dns: &D, domain: &str) -> CaaRep
     for parent in parent_domains_up_to_org(&domain_lower) {
         match dns.caa(&parent).await {
             Ok(records) if !records.is_empty() => {
-                return CaaReport {
-                    found: true,
-                    records,
-                    inherited_from: Some(parent),
-                    issues: Vec::new(),
-                };
+                return build_caa_report(records, Some(parent));
             }
             Ok(_) | Err(DnsError::NxDomain | DnsError::NoData) => continue,
             Err(DnsError::LookupFailed(msg)) => {
@@ -70,17 +70,47 @@ pub async fn analyze_caa<D: DnsLookup + ?Sized>(dns: &D, domain: &str) -> CaaRep
     }
 }
 
-/// Passively checks `_mta-sts.<domain>` and `_smtp._tls.<domain>` TXT records.
+fn build_caa_report(records: Vec<String>, inherited_from: Option<String>) -> CaaReport {
+    let has_issue_tag = records.iter().any(|rec| caa_restricts_issuance(rec));
+    let mut issues = Vec::new();
+    if !has_issue_tag {
+        issues.push(Issue {
+            code: "CAA_NO_ISSUE_TAG".to_owned(),
+            severity: Severity::Warn,
+            message: "CAA records contain only reporting/other tags (e.g. iodef) without 'issue' or 'issuewild'; any CA can still issue certificates.".to_owned(),
+        });
+    }
+    CaaReport {
+        found: true,
+        records,
+        inherited_from,
+        issues,
+    }
+}
+
+fn caa_restricts_issuance(record: &str) -> bool {
+    let mut parts = record.split_whitespace();
+    let _flags = parts.next();
+    let Some(tag) = parts.next() else {
+        return false;
+    };
+    tag.eq_ignore_ascii_case("issue") || tag.eq_ignore_ascii_case("issuewild")
+}
+
+/// Checks `_mta-sts.<domain>` TXT, fetches `https://mta-sts.<domain>/.well-known/mta-sts.txt`
+/// (SSRF-guarded, 4 KB cap), and audits `_smtp._tls.<domain>` TLS-RPT TXT records.
 pub async fn analyze_mta_sts<D: DnsLookup + ?Sized>(
     dns: &D,
     domain: &str,
     has_active_mx: bool,
+    config: &AppConfig,
 ) -> MtaStsReport {
     if !has_active_mx {
         return MtaStsReport {
             found: false,
             id: None,
             raw: None,
+            policy_mode: None,
             tls_rpt_found: false,
             tls_rpt_raw: None,
             issues: Vec::new(),
@@ -123,6 +153,48 @@ pub async fn analyze_mta_sts<D: DnsLookup + ?Sized>(
         (false, None)
     };
 
+    let mut policy_mode = None;
+    if found {
+        match fetch_mta_sts_policy(dns, &domain_lower, config).await {
+            Ok(mode) => {
+                match mode.as_str() {
+                    "enforce" => {}
+                    "testing" => issues.push(Issue {
+                        code: "MTA_STS_TESTING_MODE".to_owned(),
+                        severity: Severity::Info,
+                        message: format!(
+                            "MTA-STS policy for {domain_lower} is in 'testing' mode; switch to 'enforce' once TLS-RPT reports are clean."
+                        ),
+                    }),
+                    "none" => issues.push(Issue {
+                        code: "MTA_STS_NONE_MODE".to_owned(),
+                        severity: Severity::Warn,
+                        message: format!(
+                            "MTA-STS policy for {domain_lower} is set to 'mode: none', so inbound SMTP TLS is not enforced."
+                        ),
+                    }),
+                    other => issues.push(Issue {
+                        code: "MTA_STS_POLICY_FETCH_FAILED".to_owned(),
+                        severity: Severity::Warn,
+                        message: format!(
+                            "MTA-STS policy at mta-sts.{domain_lower} has unrecognized mode '{other}'."
+                        ),
+                    }),
+                }
+                policy_mode = Some(mode);
+            }
+            Err(err) => {
+                issues.push(Issue {
+                    code: "MTA_STS_POLICY_FETCH_FAILED".to_owned(),
+                    severity: Severity::Warn,
+                    message: format!(
+                        "Found _mta-sts TXT record, but could not verify https://mta-sts.{domain_lower}/.well-known/mta-sts.txt ({err})."
+                    ),
+                });
+            }
+        }
+    }
+
     let tls_rpt_raw = match rpt_res {
         Ok(records) => records.into_iter().find(|r| is_tls_rpt_record(r)),
         Err(_) => None,
@@ -155,10 +227,95 @@ pub async fn analyze_mta_sts<D: DnsLookup + ?Sized>(
         found,
         id,
         raw: sts_raw,
+        policy_mode,
         tls_rpt_found,
         tls_rpt_raw,
         issues,
     }
+}
+
+async fn fetch_mta_sts_policy<D: DnsLookup + ?Sized>(
+    dns: &D,
+    domain: &str,
+    config: &AppConfig,
+) -> Result<String, String> {
+    let policy_host = format!("mta-sts.{domain}");
+    let raw_ips = dns
+        .ips(&policy_host)
+        .await
+        .map_err(|e| format!("DNS failed for {policy_host}: {e}"))?;
+    let valid_ips = validate_resolved_ips(
+        &raw_ips,
+        &policy_host,
+        &config.blocked_ips,
+        &config.self_allowlist,
+    )
+    .map_err(|reason| format!("SSRF guard blocked {policy_host}: {reason}"))?;
+    let pinned_ip = valid_ips
+        .iter()
+        .copied()
+        .find(|ip| ip.is_ipv4())
+        .unwrap_or(valid_ips[0]);
+
+    let url = format!("https://{policy_host}/.well-known/mta-sts.txt");
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .resolve(&policy_host, SocketAddr::new(pinned_ip, 443))
+        .pool_max_idle_per_host(0)
+        .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
+        .timeout(Duration::from_secs(config.request_timeout_secs))
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+
+    let mut resp = client
+        .get(&url)
+        .header(PROBE_HEADER_NAME, PROBE_HEADER_VALUE)
+        .send()
+        .await
+        .map_err(|e| format!("HTTPS fetch failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+
+    let mut buf = Vec::with_capacity(512);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("body read failed: {e}"))?
+    {
+        let remaining = MAX_MTA_STS_POLICY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+
+    let text = String::from_utf8_lossy(&buf);
+    parse_mta_sts_policy_mode(&text).ok_or_else(|| "policy file missing valid 'mode:'".to_owned())
+}
+
+/// Extracts `mode` (`enforce`, `testing`, or `none`) from an RFC 8461 `mta-sts.txt` policy file.
+pub fn parse_mta_sts_policy_mode(body: &str) -> Option<String> {
+    let mut has_version = false;
+    let mut mode: Option<String> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_ascii_lowercase();
+            if key == "version" && val == "stsv1" {
+                has_version = true;
+            } else if key == "mode" && !val.is_empty() && mode.is_none() {
+                mode = Some(val);
+            }
+        }
+    }
+    if has_version { mode } else { None }
 }
 
 fn is_mta_sts_record(rec: &str) -> bool {
@@ -195,11 +352,25 @@ mod tests {
 
     #[tokio::test]
     async fn caa_present_and_missing() {
-        let dns = MockDns::new().with_caa("example.com", vec!["0 issue \"letsencrypt.org\""]);
+        let dns = MockDns::new()
+            .with_caa("example.com", vec!["0 issue \"letsencrypt.org\""])
+            .with_caa(
+                "iodef-only.com",
+                vec!["0 iodef \"mailto:sec@iodef-only.com\""],
+            );
         let present = analyze_caa(&dns, "example.com").await;
         assert!(present.found);
         assert_eq!(present.records.len(), 1);
         assert!(present.issues.is_empty());
+
+        let iodef_only = analyze_caa(&dns, "iodef-only.com").await;
+        assert!(iodef_only.found);
+        assert!(
+            iodef_only
+                .issues
+                .iter()
+                .any(|i| i.code == "CAA_NO_ISSUE_TAG" && i.severity == Severity::Warn)
+        );
 
         let missing = analyze_caa(&dns, "other.com").await;
         assert!(!missing.found);
@@ -225,22 +396,44 @@ mod tests {
         assert!(unrelated.inherited_from.is_none());
     }
 
+    #[test]
+    fn parses_mta_sts_policy_mode() {
+        let enforce = "version: STSv1\nmode: enforce\nmx: *.mail.example.com\nmax_age: 604800\n";
+        assert_eq!(
+            parse_mta_sts_policy_mode(enforce).as_deref(),
+            Some("enforce")
+        );
+
+        let testing = "version: STSv1\r\nmode: testing\r\nmx: mx.example.com\r\nmax_age: 86400\r\n";
+        assert_eq!(
+            parse_mta_sts_policy_mode(testing).as_deref(),
+            Some("testing")
+        );
+
+        assert_eq!(parse_mta_sts_policy_mode("mode: enforce\n"), None);
+    }
+
     #[tokio::test]
     async fn mta_sts_and_tls_rpt_valid_missing_and_malformed() {
+        let cfg = AppConfig::default();
         let valid_dns = MockDns::new()
             .with_txt("_mta-sts.good.test", vec!["v=STSv1; id=20261210T1200"])
             .with_txt(
                 "_smtp._tls.good.test",
                 vec!["v=TLSRPTv1; rua=mailto:tls@good.test"],
             );
-        let good = analyze_mta_sts(&valid_dns, "good.test", true).await;
+        let good = analyze_mta_sts(&valid_dns, "good.test", true, &cfg).await;
         assert!(good.found);
         assert_eq!(good.id.as_deref(), Some("20261210T1200"));
         assert!(good.tls_rpt_found);
-        assert!(good.issues.is_empty(), "unexpected: {:?}", good.issues);
+        assert!(
+            good.issues
+                .iter()
+                .any(|i| i.code == "MTA_STS_POLICY_FETCH_FAILED" && i.severity == Severity::Warn)
+        );
 
         let empty_dns = MockDns::new();
-        let missing = analyze_mta_sts(&empty_dns, "missing.test", true).await;
+        let missing = analyze_mta_sts(&empty_dns, "missing.test", true, &cfg).await;
         assert!(!missing.found);
         assert!(!missing.tls_rpt_found);
         assert!(
@@ -259,7 +452,7 @@ mod tests {
         let bad_dns = MockDns::new()
             .with_txt("_mta-sts.bad.test", vec!["v=STSv1"])
             .with_txt("_smtp._tls.bad.test", vec!["v=TLSRPTv1"]);
-        let bad = analyze_mta_sts(&bad_dns, "bad.test", true).await;
+        let bad = analyze_mta_sts(&bad_dns, "bad.test", true, &cfg).await;
         assert!(
             bad.issues
                 .iter()
@@ -275,7 +468,7 @@ mod tests {
     #[tokio::test]
     async fn mta_sts_skips_parked_domains() {
         let dns = MockDns::new();
-        let res = analyze_mta_sts(&dns, "parked.test", false).await;
+        let res = analyze_mta_sts(&dns, "parked.test", false, &AppConfig::default()).await;
         assert_eq!(dns.query_count(), 0);
         assert!(!res.found);
         assert!(!res.tls_rpt_found);

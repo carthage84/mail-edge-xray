@@ -116,7 +116,16 @@ pub async fn analyze_dmarc<D: DnsLookup + ?Sized>(
     }
 
     let raw = dmarc_records[0].clone();
-    let tags = parse_dmarc_tags(&raw);
+    let (tags, duplicates) = parse_dmarc_tags(&raw);
+    for dup_key in duplicates {
+        issues.push(Issue {
+            code: "DUPLICATE_DMARC_TAG".to_owned(),
+            severity: Severity::Warn,
+            message: format!(
+                "DMARC record at {active_dmarc_domain} contains duplicate '{dup_key}=' tag; keeping first occurrence."
+            ),
+        });
+    }
 
     validate_dmarc_tags(&tags, has_active_mx, inherited_from.is_some(), &mut issues);
 
@@ -138,8 +147,9 @@ fn is_dmarc_record(rec: &str) -> bool {
         })
 }
 
-fn parse_dmarc_tags(raw: &str) -> BTreeMap<String, String> {
+fn parse_dmarc_tags(raw: &str) -> (BTreeMap<String, String>, Vec<String>) {
     let mut tags = BTreeMap::new();
+    let mut duplicates = Vec::new();
     for segment in raw.split(';') {
         let trimmed = segment.trim();
         if trimmed.is_empty() {
@@ -149,11 +159,22 @@ fn parse_dmarc_tags(raw: &str) -> BTreeMap<String, String> {
             let k = key.trim().to_ascii_lowercase();
             let v = val.trim().to_owned();
             if !k.is_empty() {
-                tags.insert(k, v);
+                use std::collections::btree_map::Entry;
+                match tags.entry(k) {
+                    Entry::Occupied(entry) => {
+                        let key = entry.key();
+                        if !duplicates.iter().any(|d| d == key) {
+                            duplicates.push(key.clone());
+                        }
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(v);
+                    }
+                }
             }
         }
     }
-    tags
+    (tags, duplicates)
 }
 
 fn validate_dmarc_tags(
@@ -463,5 +484,27 @@ mod tests {
         assert!(report.inherited_from.is_none());
         assert_eq!(dns.query_count(), 1);
         assert!(report.issues.iter().any(|i| i.code == "MISSING_DMARC"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_dmarc_tags_keep_first_occurrence_and_warn() {
+        let dns = MockDns::new().with_txt(
+            "_dmarc.dup.test",
+            vec!["v=DMARC1; p=none; p=reject; rua=mailto:dmarc@dup.test"],
+        );
+        let report = analyze_dmarc(&dns, "dup.test", true).await;
+        assert_eq!(report.tags.get("p").map(String::as_str), Some("none"));
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == "DUPLICATE_DMARC_TAG" && i.severity == Severity::Warn)
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.code == "DMARC_MONITORING_ONLY")
+        );
     }
 }

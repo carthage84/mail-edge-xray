@@ -82,13 +82,13 @@ fn count_passed_checks(dns: &DnsReport, http: &HttpReport) -> usize {
         passed += 1;
     }
 
-    // 4. CAA present
-    if dns.caa.found {
+    // 4. CAA present with an issue/issuewild tag
+    if dns.caa.found && !dns.caa.issues.iter().any(|i| i.code == "CAA_NO_ISSUE_TAG") {
         passed += 1;
     }
 
-    // 5. MTA-STS present
-    if dns.mta_sts.found {
+    // 5. MTA-STS enforced (policy mode verified as enforce)
+    if dns.mta_sts.found && dns.mta_sts.policy_mode.as_deref() == Some("enforce") {
         passed += 1;
     }
 
@@ -334,7 +334,9 @@ pub fn generate_fixes(
     if has_actionable_http_issue(http, "MISSING_FRAME_PROTECTION") {
         missing_headers.push(("X-Frame-Options", "SAMEORIGIN"));
     }
-    if has_actionable_http_issue(http, "MISSING_REFERRER_POLICY") {
+    if has_actionable_http_issue(http, "MISSING_REFERRER_POLICY")
+        || has_actionable_http_issue(http, "WEAK_REFERRER_POLICY")
+    {
         missing_headers.push(("Referrer-Policy", "strict-origin-when-cross-origin"));
     }
     if has_actionable_http_issue(http, "MISSING_PERMISSIONS_POLICY") {
@@ -650,6 +652,7 @@ mod tests {
                 found: true,
                 id: Some("1".to_owned()),
                 raw: Some("v=STSv1; id=1".to_owned()),
+                policy_mode: Some("enforce".to_owned()),
                 tls_rpt_found: true,
                 tls_rpt_raw: None,
                 issues: vec![],
@@ -673,6 +676,7 @@ mod tests {
                 san_matches: true,
                 protocol: Some("h2".to_owned()),
                 tls_version: Some("TLSv1.3".to_owned()),
+                verify_error: None,
             }),
             server_headers: ServerHeaders {
                 server: Some("nginx".to_owned()),

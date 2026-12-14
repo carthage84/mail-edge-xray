@@ -89,13 +89,19 @@ pub fn parse_batch_domains(content: &str) -> Vec<String> {
 
 /// Formats a compact one-line summary suitable for CLI tables and batch prospecting.
 pub fn format_summary_line(report: &ScanReport) -> String {
-    let dmarc_p = report
-        .dns
-        .dmarc
-        .tags
-        .get("p")
-        .map(String::as_str)
-        .unwrap_or("none/missing");
+    let dmarc_p = if report.dns.dmarc.inherited_from.is_some() {
+        report
+            .dns
+            .dmarc
+            .tags
+            .get("sp")
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| report.dns.dmarc.tags.get("p"))
+    } else {
+        report.dns.dmarc.tags.get("p")
+    }
+    .map(String::as_str)
+    .unwrap_or("none/missing");
     let tls_days = report
         .http
         .tls
@@ -148,8 +154,15 @@ pub fn format_markdown(report: &ScanReport) -> String {
         report.dns.spf.total_lookups,
         report.dns.spf.void_lookups
     ));
+    let dmarc_inherited = report
+        .dns
+        .dmarc
+        .inherited_from
+        .as_deref()
+        .map(|org| format!(" (inherited from `{org}`)"))
+        .unwrap_or_default();
     out.push_str(&format!(
-        "- **DMARC:** `{}`\n",
+        "- **DMARC:** `{}`{dmarc_inherited}\n",
         report.dns.dmarc.raw.as_deref().unwrap_or("missing")
     ));
     let found_dkim: Vec<&str> = report
@@ -168,8 +181,15 @@ pub fn format_markdown(report: &ScanReport) -> String {
             found_dkim.join(", ")
         }
     ));
+    let caa_inherited = report
+        .dns
+        .caa
+        .inherited_from
+        .as_deref()
+        .map(|org| format!(" (inherited from `{org}`)"))
+        .unwrap_or_default();
     out.push_str(&format!(
-        "- **CAA:** {}\n",
+        "- **CAA:** {}{caa_inherited}\n",
         if report.dns.caa.found {
             report.dns.caa.records.join("; ")
         } else {
@@ -366,6 +386,7 @@ mod tests {
                     records_found: 1,
                     raw: Some("v=DMARC1; p=quarantine".to_owned()),
                     tags: BTreeMap::from([("p".to_owned(), "quarantine".to_owned())]),
+                    inherited_from: None,
                     issues: vec![],
                 },
                 dkim: DkimReport {
@@ -376,6 +397,7 @@ mod tests {
                 caa: CaaReport {
                     found: false,
                     records: vec![],
+                    inherited_from: None,
                     issues: vec![],
                 },
                 mta_sts: MtaStsReport {

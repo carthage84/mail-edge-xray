@@ -156,6 +156,7 @@ mod tests {
                     records_found: 0,
                     raw: None,
                     tags: BTreeMap::new(),
+                    inherited_from: None,
                     issues: vec![],
                 },
                 dkim: DkimReport {
@@ -166,6 +167,7 @@ mod tests {
                 caa: CaaReport {
                     found: false,
                     records: vec![],
+                    inherited_from: None,
                     issues: vec![],
                 },
                 mta_sts: MtaStsReport {

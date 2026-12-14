@@ -5,6 +5,17 @@ All notable changes to **Mail & Edge X-Ray** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-14
+
+### Security
+- **Stricter HTTP `GET` Fallback:** Restricted `HEAD -> GET` fallback strictly to query-free `/` on the same organizational domain (`path == "/" && query.is_none() && same_org`), eliminating foreign `/` and same-origin non-root path (e.g. `/logout`) `GET` requests.
+- **Rightmost `X-Forwarded-For` Parsing:** Used `.next_back()` on `X-Forwarded-For` when the direct peer is loopback so spoofed leftmost client headers cannot bypass rate limiting when `X-Real-IP` is absent.
+- **CGNAT `systemd` Egress Filter:** Added `100.64.0.0/10` to `IPAddressDeny` in `deploy/mail-edge-xray.service`.
+
+### Fixed
+- **CAA `issuewild`-Only Detection (RFC 8659 §4.3):** Flagged CAA record sets that publish `issuewild` without `issue` (`CAA_ISSUEWILD_ONLY`), since non-wildcard certificates remain unrestricted.
+- **Explicit Revoked DKIM Reporting (RFC 6376 §3.6.1):** Reported empty `p=` DKIM selectors as an explicit `DKIM_KEY_REVOKED` (`Info`) finding instead of silently treating them as absent.
+
 ## [0.1.5] - 2026-12-14
 
 ### Security

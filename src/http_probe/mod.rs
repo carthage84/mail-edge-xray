@@ -258,6 +258,10 @@ pub async fn probe_http<D: DnsLookup + ?Sized>(
                         severity: Severity::Warn,
                         message: msg,
                     });
+                    // Still inspect the TLS certificate directly so expired/self-signed/bad-SAN
+                    // certs report concrete TLS diagnostics instead of only HTTPS_PROBE_FAILED.
+                    final_https_host = Some(host.into_inner());
+                    final_https_ip = Some(pinned_ip);
                 }
             }
         }
@@ -359,6 +363,15 @@ async fn walk_http_chain<D: DnsLookup + ?Sized>(
                         severity: Severity::Warn,
                         message: msg,
                     });
+                    if url.scheme() == "https" {
+                        return WalkResult {
+                            chain,
+                            final_headers: Vec::new(),
+                            final_https_host: Some(host.into_inner()),
+                            final_https_ip: Some(pinned_ip),
+                            errors,
+                        };
+                    }
                     break;
                 }
             };

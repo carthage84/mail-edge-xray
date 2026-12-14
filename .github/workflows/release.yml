@@ -83,7 +83,7 @@ jobs:
 
           mkdir -p "${STAGE_DIR}/deploy" release-assets
           cp target/x86_64-unknown-linux-musl/release/mail-edge-xray "${STAGE_DIR}/"
-          cp LICENSE README.md .env.example "${STAGE_DIR}/"
+          cp LICENSE THIRD_PARTY_LICENSES.md README.md .env.example "${STAGE_DIR}/"
           cp deploy/mail-edge-xray.service deploy/nginx-xray.conf.example "${STAGE_DIR}/deploy/"
 
           tar -C dist -czf "release-assets/${PKG_NAME}.tar.gz" "${PKG_NAME}"

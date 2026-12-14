@@ -291,6 +291,8 @@ fn apply_api_security_headers(headers: &mut HeaderMap, noindex: bool) {
     }
 }
 
+const INDEX_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
 async fn serve_index(RawQuery(raw_query): RawQuery) -> Response {
     let has_domain_param = raw_query
         .as_deref()
@@ -308,6 +310,7 @@ async fn serve_index(RawQuery(raw_query): RawQuery) -> Response {
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, INDEX_CSP)
         .body(Body::from(html))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
 
@@ -334,6 +337,8 @@ async fn serve_static(uri: Uri) -> Response {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let cache_control = if path.ends_with(".html") {
         "no-cache"
+    } else if path.ends_with(".woff2") {
+        "public, max-age=86400"
     } else {
         "public, max-age=300"
     };
@@ -598,6 +603,12 @@ mod tests {
             .unwrap();
         assert_eq!(home.status(), StatusCode::OK);
         assert!(home.headers().get("x-robots-tag").is_none());
+        assert!(
+            home.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|csp| csp.contains("default-src 'self'"))
+        );
         let html = String::from_utf8(
             home.into_body()
                 .collect()
@@ -607,6 +618,7 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
+        assert!(!html.contains("fonts.googleapis.com"));
         for needle in [
             "og:image",
             "twitter:card",
@@ -660,6 +672,7 @@ mod tests {
         );
 
         let robots = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/robots.txt")
@@ -680,6 +693,27 @@ mod tests {
         )
         .unwrap();
         assert!(robots_body.contains("Disallow: /api/"));
+
+        let font = app
+            .oneshot(
+                Request::builder()
+                    .uri("/fonts/fira-code-latin-wght-normal.woff2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(font.status(), StatusCode::OK);
+        assert!(
+            font.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("font/woff2")
+        );
+        let font_bytes = font.into_body().collect().await.unwrap().to_bytes();
+        assert!(font_bytes.starts_with(b"wOF2"));
     }
 
     #[tokio::test]

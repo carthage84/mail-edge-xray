@@ -1,4 +1,5 @@
 import { DEMO_FIXTURES } from "./fixtures.js";
+import { sanitizeDomainInput } from "./input.js";
 import { renderSpfGraph } from "./spf-graph.js";
 import { buildMarkdownSummary, renderReport } from "./report.js";
 
@@ -54,7 +55,7 @@ function displayReport(report, isDemo) {
 }
 
 async function runLiveScan(rawDomain, pushHistory = true) {
-  const domain = rawDomain.trim();
+  const domain = sanitizeDomainInput(rawDomain);
   if (!domain) {
     showError("Please enter a domain name (e.g. badtrip.software).");
     return;
@@ -82,10 +83,28 @@ async function runLiveScan(rawDomain, pushHistory = true) {
       signal: activeController.signal,
       headers: { Accept: "application/json" },
     });
-    const data = await resp.json();
+
+    if (resp.status === 429) {
+      showError("Rate limit exceeded — please wait a few seconds before scanning again.");
+      setLoading(false, "");
+      return;
+    }
+
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch {
+      data = null;
+    }
 
     if (!resp.ok) {
       showError(data?.message || `Scan failed with HTTP ${resp.status}.`);
+      setLoading(false, "");
+      return;
+    }
+
+    if (!data || typeof data !== "object") {
+      showError("Received an unexpected non-JSON response from /api/scan.");
       setLoading(false, "");
       return;
     }

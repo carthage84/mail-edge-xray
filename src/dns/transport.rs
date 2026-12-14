@@ -71,13 +71,20 @@ pub async fn analyze_caa<D: DnsLookup + ?Sized>(dns: &D, domain: &str) -> CaaRep
 }
 
 fn build_caa_report(records: Vec<String>, inherited_from: Option<String>) -> CaaReport {
-    let has_issue_tag = records.iter().any(|rec| caa_restricts_issuance(rec));
+    let has_issue = records.iter().any(|rec| caa_tag_is(rec, "issue"));
+    let has_issuewild = records.iter().any(|rec| caa_tag_is(rec, "issuewild"));
     let mut issues = Vec::new();
-    if !has_issue_tag {
+    if !has_issue && !has_issuewild {
         issues.push(Issue {
             code: "CAA_NO_ISSUE_TAG".to_owned(),
             severity: Severity::Warn,
             message: "CAA records contain only reporting/other tags (e.g. iodef) without 'issue' or 'issuewild'; any CA can still issue certificates.".to_owned(),
+        });
+    } else if !has_issue && has_issuewild {
+        issues.push(Issue {
+            code: "CAA_ISSUEWILD_ONLY".to_owned(),
+            severity: Severity::Warn,
+            message: "CAA records publish 'issuewild' without 'issue'; non-wildcard certificates remain unrestricted by any CA (RFC 8659 §4.3).".to_owned(),
         });
     }
     CaaReport {
@@ -88,13 +95,12 @@ fn build_caa_report(records: Vec<String>, inherited_from: Option<String>) -> Caa
     }
 }
 
-fn caa_restricts_issuance(record: &str) -> bool {
+fn caa_tag_is(record: &str, expected: &str) -> bool {
     let mut parts = record.split_whitespace();
     let _flags = parts.next();
-    let Some(tag) = parts.next() else {
-        return false;
-    };
-    tag.eq_ignore_ascii_case("issue") || tag.eq_ignore_ascii_case("issuewild")
+    parts
+        .next()
+        .is_some_and(|tag| tag.eq_ignore_ascii_case(expected))
 }
 
 /// Checks `_mta-sts.<domain>` TXT, fetches `https://mta-sts.<domain>/.well-known/mta-sts.txt`
@@ -357,7 +363,8 @@ mod tests {
             .with_caa(
                 "iodef-only.com",
                 vec!["0 iodef \"mailto:sec@iodef-only.com\""],
-            );
+            )
+            .with_caa("wild-only.com", vec!["0 issuewild \"letsencrypt.org\""]);
         let present = analyze_caa(&dns, "example.com").await;
         assert!(present.found);
         assert_eq!(present.records.len(), 1);
@@ -370,6 +377,15 @@ mod tests {
                 .issues
                 .iter()
                 .any(|i| i.code == "CAA_NO_ISSUE_TAG" && i.severity == Severity::Warn)
+        );
+
+        let wild_only = analyze_caa(&dns, "wild-only.com").await;
+        assert!(wild_only.found);
+        assert!(
+            wild_only
+                .issues
+                .iter()
+                .any(|i| i.code == "CAA_ISSUEWILD_ONLY" && i.severity == Severity::Warn)
         );
 
         let missing = analyze_caa(&dns, "other.com").await;

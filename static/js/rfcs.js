@@ -36,10 +36,12 @@ export const RFC_BY_ISSUE_CODE = {
 
   // DKIM (RFC 6376)
   M365_MISSING_DKIM: { label: "RFC 6376", url: "https://datatracker.ietf.org/doc/html/rfc6376" },
+  DKIM_KEY_REVOKED: { label: "RFC 6376 §3.6.1", url: "https://datatracker.ietf.org/doc/html/rfc6376#section-3.6.1" },
 
   // Transport DNS (RFC 8659, 8461, 8460)
   NO_CAA_RECORD: { label: "RFC 8659", url: "https://datatracker.ietf.org/doc/html/rfc8659" },
   CAA_NO_ISSUE_TAG: { label: "RFC 8659 §4", url: "https://datatracker.ietf.org/doc/html/rfc8659#section-4" },
+  CAA_ISSUEWILD_ONLY: { label: "RFC 8659 §4.3", url: "https://datatracker.ietf.org/doc/html/rfc8659#section-4.3" },
   NO_MTA_STS: { label: "RFC 8461", url: "https://datatracker.ietf.org/doc/html/rfc8461" },
   INVALID_MTA_STS: { label: "RFC 8461", url: "https://datatracker.ietf.org/doc/html/rfc8461" },
   MTA_STS_TESTING_MODE: { label: "RFC 8461 §3.2", url: "https://datatracker.ietf.org/doc/html/rfc8461#section-3.2" },

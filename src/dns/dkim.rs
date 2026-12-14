@@ -118,38 +118,69 @@ pub async fn probe_dkim<D: DnsLookup + ?Sized>(
         async move {
             let (cname_res, txt_res) = tokio::join!(dns.cname(&fqdn), dns.txt(&fqdn));
 
-            let has_dkim_txt = txt_res
-                .as_ref()
-                .is_ok_and(|records| records.iter().any(|rec| looks_like_dkim_txt(rec)));
+            let mut saw_active = false;
+            let mut saw_revoked = false;
+            if let Ok(records) = &txt_res {
+                for rec in records {
+                    match classify_dkim_txt(rec) {
+                        DkimTxtState::Active => saw_active = true,
+                        DkimTxtState::Revoked => saw_revoked = true,
+                        DkimTxtState::NonDkim => {}
+                    }
+                }
+            }
 
-            if has_dkim_txt {
+            if saw_active {
                 if let Ok(Some(target)) = cname_res {
-                    return DkimProbeResult {
+                    return (
+                        DkimProbeResult {
+                            selector: selector.to_owned(),
+                            found: true,
+                            record_type: Some("CNAME".to_owned()),
+                            target: Some(target),
+                        },
+                        false,
+                    );
+                }
+                return (
+                    DkimProbeResult {
                         selector: selector.to_owned(),
                         found: true,
-                        record_type: Some("CNAME".to_owned()),
-                        target: Some(target),
-                    };
-                }
-                return DkimProbeResult {
-                    selector: selector.to_owned(),
-                    found: true,
-                    record_type: Some("TXT".to_owned()),
-                    target: None,
-                };
+                        record_type: Some("TXT".to_owned()),
+                        target: None,
+                    },
+                    false,
+                );
             }
 
-            DkimProbeResult {
-                selector: selector.to_owned(),
-                found: false,
-                record_type: None,
-                target: None,
-            }
+            (
+                DkimProbeResult {
+                    selector: selector.to_owned(),
+                    found: false,
+                    record_type: None,
+                    target: None,
+                },
+                saw_revoked,
+            )
         }
     });
 
-    let probed = join_all(futures).await;
+    let probe_outcomes = join_all(futures).await;
+    let mut probed = Vec::with_capacity(probe_outcomes.len());
     let mut issues = Vec::new();
+    for (result, revoked) in probe_outcomes {
+        if revoked {
+            issues.push(Issue {
+                code: "DKIM_KEY_REVOKED".to_owned(),
+                severity: Severity::Info,
+                message: format!(
+                    "DKIM selector '{}._domainkey.{domain_lower}' has an explicitly revoked key (empty 'p=' tag per RFC 6376 §3.6.1).",
+                    result.selector
+                ),
+            });
+        }
+        probed.push(result);
+    }
     let mut note = DKIM_HONEST_NOTE.to_owned();
 
     if detected_provider == "Microsoft 365" {
@@ -179,8 +210,18 @@ pub async fn probe_dkim<D: DnsLookup + ?Sized>(
     }
 }
 
-fn looks_like_dkim_txt(record: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DkimTxtState {
+    Active,
+    Revoked,
+    NonDkim,
+}
+
+fn classify_dkim_txt(record: &str) -> DkimTxtState {
     let mut saw_invalid_version = false;
+    let mut saw_dkim_version = false;
+    let mut saw_key_type = false;
+    let mut saw_p = false;
     let mut has_non_empty_p = false;
 
     for segment in record.split(';') {
@@ -195,11 +236,15 @@ fn looks_like_dkim_txt(record: &str) -> bool {
         let val = raw_val.trim();
         match key.as_str() {
             "v" => {
-                if !val.eq_ignore_ascii_case("dkim1") {
+                if val.eq_ignore_ascii_case("dkim1") {
+                    saw_dkim_version = true;
+                } else {
                     saw_invalid_version = true;
                 }
             }
+            "k" => saw_key_type = true,
             "p" => {
+                saw_p = true;
                 // RFC 6376 §3.6.1: an empty `p=` tag explicitly marks a revoked key.
                 if !val.is_empty() {
                     has_non_empty_p = true;
@@ -209,7 +254,15 @@ fn looks_like_dkim_txt(record: &str) -> bool {
         }
     }
 
-    !saw_invalid_version && has_non_empty_p
+    if saw_invalid_version {
+        DkimTxtState::NonDkim
+    } else if has_non_empty_p {
+        DkimTxtState::Active
+    } else if saw_p && (saw_dkim_version || saw_key_type) {
+        DkimTxtState::Revoked
+    } else {
+        DkimTxtState::NonDkim
+    }
 }
 
 #[cfg(test)]
@@ -308,6 +361,16 @@ mod tests {
             );
             assert!(item.record_type.is_none());
         }
+        assert!(
+            res.issues.iter().any(|i| {
+                i.code == "DKIM_KEY_REVOKED"
+                    && i.severity == Severity::Info
+                    && i.message.contains("s2._domainkey.example.com")
+            }),
+            "expected DKIM_KEY_REVOKED for s2 in {:?}",
+            res.issues
+        );
+        assert_eq!(res.issues.len(), 1);
     }
 
     #[tokio::test]

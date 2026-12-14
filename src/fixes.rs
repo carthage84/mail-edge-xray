@@ -82,8 +82,14 @@ fn count_passed_checks(dns: &DnsReport, http: &HttpReport) -> usize {
         passed += 1;
     }
 
-    // 4. CAA present with an issue/issuewild tag
-    if dns.caa.found && !dns.caa.issues.iter().any(|i| i.code == "CAA_NO_ISSUE_TAG") {
+    // 4. CAA present with an `issue` tag (not iodef-only or issuewild-only)
+    if dns.caa.found
+        && !dns
+            .caa
+            .issues
+            .iter()
+            .any(|i| matches!(i.code.as_str(), "CAA_NO_ISSUE_TAG" | "CAA_ISSUEWILD_ONLY"))
+    {
         passed += 1;
     }
 

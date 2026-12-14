@@ -1,13 +1,15 @@
 //! Axum HTTP API server and embedded static asset handler.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Query, RawQuery, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
+use axum::extract::{ConnectInfo, Query, RawQuery, State};
+use axum::http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rust_embed::RustEmbed;
@@ -15,20 +17,59 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AppConfig;
 use crate::dns::{DnsLookup, HickoryDns};
+use crate::http_probe::PROBE_HEADER_NAME;
 use crate::scanner::{ScanError, Scanner};
 
 #[derive(RustEmbed)]
 #[folder = "static/"]
 struct StaticAssets;
 
+struct RateLimiter {
+    max_per_min: u32,
+    buckets: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+}
+
+impl RateLimiter {
+    fn new(max_per_min: u32) -> Self {
+        Self {
+            max_per_min,
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn check(&self, ip: IpAddr) -> bool {
+        if self.max_per_min == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut map = self.buckets.lock().expect("rate limiter mutex poisoned");
+        if map.len() > 4096 {
+            map.retain(|_, (started, _)| now.duration_since(*started) < window);
+        }
+        let entry = map.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= window {
+            *entry = (now, 1);
+            true
+        } else if entry.1 < self.max_per_min {
+            entry.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct AppState<D: DnsLookup> {
     scanner: Arc<Scanner<D>>,
+    rate_limiter: Arc<RateLimiter>,
 }
 
 impl<D: DnsLookup> Clone for AppState<D> {
     fn clone(&self) -> Self {
         Self {
             scanner: self.scanner.clone(),
+            rate_limiter: self.rate_limiter.clone(),
         }
     }
 }
@@ -54,7 +95,11 @@ struct ApiError {
 
 /// Builds the Axum `Router` for `/healthz`, `/api/scan`, `/`, and embedded static assets.
 pub fn build_router<D: DnsLookup + 'static>(scanner: Arc<Scanner<D>>) -> Router {
-    let state = AppState { scanner };
+    let rate_limiter = Arc::new(RateLimiter::new(scanner.config().rate_limit_per_min));
+    let state = AppState {
+        scanner,
+        rate_limiter,
+    };
     Router::new()
         .route("/healthz", get(healthz::<D>))
         .route("/api/scan", get(api_scan::<D>))
@@ -79,10 +124,13 @@ pub async fn serve(config: AppConfig) -> Result<(), String> {
 
     println!("mail-edge-xray listening on http://{bind_addr}");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(|e| format!("server error: {e}"))
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(|e| format!("server error: {e}"))
 }
 
 async fn shutdown_signal() {
@@ -101,9 +149,59 @@ async fn healthz<D: DnsLookup>(State(state): State<AppState<D>>) -> Response {
 }
 
 async fn api_scan<D: DnsLookup>(
+    method: Method,
+    headers: HeaderMap,
+    extensions: Extensions,
     State(state): State<AppState<D>>,
     Query(query): Query<ScanQuery>,
 ) -> Response {
+    // Axum routes HEAD to `get()` by default; refuse HEAD on `/api/scan` to block self-probe loops.
+    if method != Method::GET {
+        return api_error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "Only GET requests are allowed on /api/scan.".to_owned(),
+        );
+    }
+
+    // Refuse outbound probe self-calls regardless of CDN, IP, or hostname.
+    let is_probe_ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ua| ua.to_ascii_lowercase().starts_with("mail-edge-xray/"));
+    if headers.contains_key(PROBE_HEADER_NAME) || is_probe_ua {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "probe_loop_blocked",
+            "Recursive scanner requests are not permitted.".to_owned(),
+        );
+    }
+
+    // Block cross-site browser triggers (e.g. `<img src>` or `fetch(..., { mode: "no-cors" })`).
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+    {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "cross_site_blocked",
+            "Cross-site browser requests to /api/scan are not permitted.".to_owned(),
+        );
+    }
+
+    let peer_ip = extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let client_ip = extract_client_ip(&headers, peer_ip);
+    if !state.rate_limiter.check(client_ip) {
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Rate limit exceeded — please wait before scanning again.".to_owned(),
+        );
+    }
+
     let Some(raw_domain) = query
         .domain
         .as_deref()
@@ -131,12 +229,39 @@ async fn api_scan<D: DnsLookup>(
             "scan_timeout",
             format!("Scan timed out after {secs}s."),
         ),
+        Err(ScanError::Busy) => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "scanner_busy",
+            "All concurrent scan slots are currently busy; retry shortly.".to_owned(),
+        ),
         Err(ScanError::ConcurrencyClosed) => api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "service_unavailable",
             "Scan concurrency limiter closed.".to_owned(),
         ),
     }
+}
+
+fn extract_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> IpAddr {
+    // Only trust X-Real-IP / X-Forwarded-For when the direct peer is loopback (local reverse proxy).
+    if peer_ip.is_some_and(|ip| ip.is_loopback()) {
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip;
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return ip;
+        }
+    }
+    peer_ip.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 fn api_error(status: StatusCode, code: &'static str, message: String) -> Response {
@@ -555,5 +680,96 @@ mod tests {
         )
         .unwrap();
         assert!(robots_body.contains("Disallow: /api/"));
+    }
+
+    #[tokio::test]
+    async fn api_scan_blocks_head_probe_loops_cross_site_and_rate_limits() {
+        let app = test_app();
+
+        // 1. HEAD /api/scan is rejected with 405 Method Not Allowed.
+        let head = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/api/scan?domain=example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // 2. Self-probe header and scanner User-Agent are rejected with 403 Forbidden.
+        let probe_hdr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/scan?domain=example.com")
+                    .header(PROBE_HEADER_NAME, "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_hdr.status(), StatusCode::FORBIDDEN);
+
+        let probe_ua = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/scan?domain=example.com")
+                    .header(header::USER_AGENT, "mail-edge-xray/0.1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_ua.status(), StatusCode::FORBIDDEN);
+
+        // 3. Cross-site browser requests are rejected with 403 Forbidden.
+        let cross_site = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/scan?domain=example.com")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+
+        // 4. In-process rate limiter returns 429 once limit is exceeded.
+        let dns = Arc::new(MockDns::new().with_ips_err("example.com", DnsError::NoData));
+        let cfg = AppConfig {
+            rate_limit_per_min: 2,
+            ..AppConfig::default()
+        };
+        let limited_app = build_router(Arc::new(Scanner::new(dns, cfg)));
+        for _ in 0..2 {
+            let ok = limited_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/scan?domain=example.com")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), StatusCode::OK);
+        }
+        let blocked = limited_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/scan?domain=example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }

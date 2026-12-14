@@ -12,7 +12,7 @@ use url::Url;
 
 use crate::config::AppConfig;
 use crate::dns::DnsLookup;
-use crate::domain::{ValidatedDomain, validate_domain};
+use crate::domain::{ValidatedDomain, organizational_domain, validate_domain};
 use crate::http_probe::audit::{RawHttpSnapshot, audit_http, extract_root_spf_signals};
 use crate::model::{HttpReport, Issue, RedirectHop, Severity, SpfReport};
 use crate::net_guard::validate_resolved_ips;
@@ -21,6 +21,9 @@ use crate::net_guard::validate_resolved_ips;
 pub const MAX_REDIRECT_HOPS: usize = 5;
 /// User-Agent sent on passive HTTP probes.
 pub const USER_AGENT: &str = "mail-edge-xray/0.1 (+https://github.com/carthage84/mail-edge-xray)";
+/// Loop-prevention header sent on all outbound HTTP probes and rejected by `/api/scan`.
+pub const PROBE_HEADER_NAME: &str = "x-mail-edge-xray-probe";
+pub const PROBE_HEADER_VALUE: &str = "1";
 
 /// Validates a hop URL (or relative `Location` joined against `base`) for SSRF safety.
 ///
@@ -94,6 +97,7 @@ async fn resolve_and_pin_ip<D: DnsLookup + ?Sized>(
 async fn send_header_only_request(
     url: &Url,
     host: &str,
+    origin_domain: &str,
     pinned_ip: IpAddr,
     port: u16,
     config: &AppConfig,
@@ -101,30 +105,49 @@ async fn send_header_only_request(
     let client = reqwest::Client::builder()
         .redirect(Policy::none())
         .resolve(host, SocketAddr::new(pinned_ip, port))
+        .pool_max_idle_per_host(0)
         .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
         .timeout(Duration::from_secs(config.request_timeout_secs))
         .user_agent(USER_AGENT)
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))?;
 
-    let head_res = client.head(url.clone()).send().await;
+    let head_res = client
+        .head(url.clone())
+        .header(PROBE_HEADER_NAME, PROBE_HEADER_VALUE)
+        .send()
+        .await;
 
-    let should_fallback_get = match &head_res {
-        Err(_) => true,
-        Ok(resp) => {
-            let status = resp.status();
-            matches!(
-                status,
-                StatusCode::METHOD_NOT_ALLOWED
-                    | StatusCode::FORBIDDEN
-                    | StatusCode::NOT_IMPLEMENTED
-            ) || (url.scheme() == "http" && status.is_success())
-        }
-    };
+    // Only allow GET fallback when there is no query string and either we are probing `/`
+    // or redirecting within the same organizational domain (prevents third-party GET abuse).
+    let same_org_or_root = url.path() == "/"
+        || organizational_domain(host).is_some_and(|h_org| {
+            organizational_domain(origin_domain).is_some_and(|o_org| h_org == o_org)
+        });
+    let get_fallback_allowed = url.query().is_none() && same_org_or_root;
+
+    let should_fallback_get = get_fallback_allowed
+        && match &head_res {
+            Err(_) => true,
+            Ok(resp) => {
+                let status = resp.status();
+                matches!(
+                    status,
+                    StatusCode::METHOD_NOT_ALLOWED
+                        | StatusCode::FORBIDDEN
+                        | StatusCode::NOT_IMPLEMENTED
+                ) || (url.scheme() == "http" && status.is_success())
+            }
+        };
 
     let resp = if should_fallback_get {
         // Fallback to GET and drop the response immediately after reading status/headers without reading the body stream.
-        match client.get(url.clone()).send().await {
+        match client
+            .get(url.clone())
+            .header(PROBE_HEADER_NAME, PROBE_HEADER_VALUE)
+            .send()
+            .await
+        {
             Ok(get_resp) => get_resp,
             Err(get_err) => match head_res {
                 Ok(head_resp) => head_resp,
@@ -136,7 +159,10 @@ async fn send_header_only_request(
             },
         }
     } else {
-        head_res.expect("head_res checked Ok above")
+        match head_res {
+            Ok(resp) => resp,
+            Err(head_err) => return Err(format!("HTTP HEAD failed for '{url}': {head_err}")),
+        }
     };
 
     let final_status = resp.status().as_u16();
@@ -204,7 +230,16 @@ pub async fn probe_http<D: DnsLookup + ?Sized>(
         if let Ok((url, host, port)) = validate_hop_url(&https_url_str, None)
             && let Ok((pinned_ip, _)) = resolve_and_pin_ip(dns, host.as_str(), config).await
         {
-            match send_header_only_request(&url, host.as_str(), pinned_ip, port, config).await {
+            match send_header_only_request(
+                &url,
+                host.as_str(),
+                &domain_lower,
+                pinned_ip,
+                port,
+                config,
+            )
+            .await
+            {
                 Ok((status, headers)) => {
                     if redirect_chain.is_empty() {
                         redirect_chain.push(RedirectHop {
@@ -314,7 +349,9 @@ async fn walk_http_chain<D: DnsLookup + ?Sized>(
         };
 
         let (status, headers) =
-            match send_header_only_request(&url, host.as_str(), pinned_ip, port, config).await {
+            match send_header_only_request(&url, host.as_str(), domain, pinned_ip, port, config)
+                .await
+            {
                 Ok(v) => v,
                 Err(msg) => {
                     errors.push(Issue {
@@ -390,9 +427,10 @@ async fn probe_www_status<D: DnsLookup + ?Sized>(
     let url_str = format!("https://{www_domain}/");
     let (url, host, port) = validate_hop_url(&url_str, None).ok()?;
     let (pinned_ip, _) = resolve_and_pin_ip(dns, host.as_str(), config).await.ok()?;
-    let (status, _) = send_header_only_request(&url, host.as_str(), pinned_ip, port, config)
-        .await
-        .ok()?;
+    let (status, _) =
+        send_header_only_request(&url, host.as_str(), www_domain, pinned_ip, port, config)
+            .await
+            .ok()?;
     Some(status)
 }
 
@@ -493,6 +531,7 @@ mod tests {
         let (status, headers) = send_header_only_request(
             &url,
             "example.test",
+            "example.test",
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port,
             &AppConfig::default(),
@@ -525,6 +564,7 @@ mod tests {
         let (status_drop, _) = send_header_only_request(
             &url_drop,
             "drop.test",
+            "drop.test",
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port_drop,
             &AppConfig::default(),
@@ -545,6 +585,7 @@ mod tests {
         let url_405 = Url::parse(&format!("http://m405.test:{port_405}/")).unwrap();
         let (status_405, _) = send_header_only_request(
             &url_405,
+            "m405.test",
             "m405.test",
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port_405,

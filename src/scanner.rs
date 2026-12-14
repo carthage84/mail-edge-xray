@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use thiserror::Error;
 
-use crate::cache::ScanCache;
+use crate::cache::{InFlightSlot, PermitError, ScanCache};
 use crate::config::AppConfig;
 use crate::dns::DnsLookup;
 use crate::dns::dkim::probe_dkim;
@@ -27,6 +27,9 @@ pub enum ScanError {
 
     #[error("scan timed out after {0}s")]
     TimedOut(u64),
+
+    #[error("scanner is busy; all concurrent scan slots are in use")]
+    Busy,
 
     #[error("scan concurrency limiter closed")]
     ConcurrencyClosed,
@@ -60,13 +63,45 @@ impl<D: DnsLookup> Scanner<D> {
         &self.config
     }
 
-    /// Scans `raw_domain`, returning a cached report when available.
+    /// Scans `raw_domain`, returning a cached report when available or coalescing concurrent scans.
     pub async fn scan(&self, raw_domain: &str) -> Result<ScanReport, ScanError> {
         let domain = validate_domain(raw_domain)?;
         if let Some(cached) = self.cache.get(domain.as_str()) {
             return Ok(cached);
         }
-        self.run_scan(domain.into_inner()).await
+
+        let domain_str = domain.into_inner();
+        match self.cache.begin_or_join(&domain_str) {
+            InFlightSlot::Leader(guard) => {
+                // Re-check cache after claiming leadership in case a previous scan just finished.
+                if let Some(cached) = self.cache.get(&domain_str) {
+                    guard.finish(Ok(cached.clone()));
+                    return Ok(cached);
+                }
+                let res = self.run_scan(domain_str).await;
+                match &res {
+                    Ok(report) => guard.finish(Ok(report.clone())),
+                    Err(err) => guard.finish(Err(err.to_string())),
+                }
+                res
+            }
+            InFlightSlot::Follower(mut rx) => {
+                let wait = Duration::from_secs(self.config.scan_timeout_secs.saturating_add(2));
+                match tokio::time::timeout(wait, rx.recv()).await {
+                    Ok(Ok(Ok(mut report))) => {
+                        report.cached = true;
+                        Ok(report)
+                    }
+                    Ok(Ok(Err(_))) | Ok(Err(_)) => {
+                        if let Some(cached) = self.cache.get(&domain_str) {
+                            return Ok(cached);
+                        }
+                        self.run_scan(domain_str).await
+                    }
+                    Err(_) => Err(ScanError::TimedOut(self.config.scan_timeout_secs)),
+                }
+            }
+        }
     }
 
     /// Scans `raw_domain` bypassing cache lookup (still populates cache with the fresh result).
@@ -78,9 +113,12 @@ impl<D: DnsLookup> Scanner<D> {
     async fn run_scan(&self, domain: String) -> Result<ScanReport, ScanError> {
         let _permit = self
             .cache
-            .acquire_permit()
+            .acquire_permit_timeout(Duration::from_secs(2))
             .await
-            .map_err(|_| ScanError::ConcurrencyClosed)?;
+            .map_err(|e| match e {
+                PermitError::TimedOut => ScanError::Busy,
+                PermitError::Closed => ScanError::ConcurrencyClosed,
+            })?;
 
         let timeout_secs = self.config.scan_timeout_secs;
         let report = tokio::time::timeout(

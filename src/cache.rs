@@ -1,12 +1,59 @@
-//! In-memory LRU + TTL scan cache and concurrency semaphore.
+//! In-memory LRU + TTL scan cache, single-flight coalescing, and concurrency semaphore.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, broadcast};
 
 use crate::model::ScanReport;
+
+/// Result of attempting to begin or join an in-flight scan for a domain.
+pub enum InFlightSlot {
+    /// Caller is the leader responsible for running the scan and completing the slot.
+    Leader(InFlightGuard),
+    /// Another task is already scanning this domain; await the shared result.
+    Follower(broadcast::Receiver<Result<ScanReport, String>>),
+}
+
+/// Errors when acquiring a scan concurrency permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermitError {
+    TimedOut,
+    Closed,
+}
+
+/// RAII guard that removes the in-flight entry if dropped before completion (cancel-safe).
+pub struct InFlightGuard {
+    domain: String,
+    in_flight: Arc<Mutex<HashMap<String, broadcast::Sender<Result<ScanReport, String>>>>>,
+    sender: Option<broadcast::Sender<Result<ScanReport, String>>>,
+}
+
+impl InFlightGuard {
+    /// Publishes the scan outcome to all waiting followers and clears the in-flight slot.
+    pub fn finish(mut self, result: Result<ScanReport, String>) {
+        self.remove_slot();
+        if let Some(tx) = self.sender.take() {
+            let _ = tx.send(result);
+        }
+    }
+
+    fn remove_slot(&self) {
+        let mut map = self.in_flight.lock().expect("in_flight mutex poisoned");
+        map.remove(&self.domain);
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.sender.take() {
+            self.remove_slot();
+            let _ = tx.send(Err("in-flight scan cancelled".to_owned()));
+        }
+    }
+}
 
 struct CacheEntry {
     report: ScanReport,
@@ -14,12 +61,13 @@ struct CacheEntry {
     last_accessed: u64,
 }
 
-/// Thread-safe LRU+TTL cache paired with a concurrency semaphore for outbound scans.
+/// Thread-safe LRU+TTL cache paired with single-flight coalescing and a concurrency semaphore.
 pub struct ScanCache {
     max_entries: usize,
     ttl: Duration,
     entries: Mutex<HashMap<String, CacheEntry>>,
-    access_seq: Mutex<u64>,
+    access_seq: AtomicU64,
+    in_flight: Arc<Mutex<HashMap<String, broadcast::Sender<Result<ScanReport, String>>>>>,
     semaphore: Arc<Semaphore>,
 }
 
@@ -30,7 +78,8 @@ impl ScanCache {
             max_entries,
             ttl,
             entries: Mutex::new(HashMap::new()),
-            access_seq: Mutex::new(0),
+            access_seq: AtomicU64::new(0),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             semaphore: Arc::new(Semaphore::new(max_concurrent_scans.max(1))),
         }
     }
@@ -38,6 +87,34 @@ impl ScanCache {
     /// Acquires a concurrency permit for running an outbound scan.
     pub async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit, AcquireError> {
         self.semaphore.clone().acquire_owned().await
+    }
+
+    /// Acquires a concurrency permit within `wait`, failing fast when all slots are busy.
+    pub async fn acquire_permit_timeout(
+        &self,
+        wait: Duration,
+    ) -> Result<OwnedSemaphorePermit, PermitError> {
+        match tokio::time::timeout(wait, self.semaphore.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(PermitError::Closed),
+            Err(_) => Err(PermitError::TimedOut),
+        }
+    }
+
+    /// Claims leadership for scanning `domain`, or returns a receiver to join an active scan.
+    pub fn begin_or_join(&self, domain: &str) -> InFlightSlot {
+        let key = domain.to_ascii_lowercase();
+        let mut map = self.in_flight.lock().expect("in_flight mutex poisoned");
+        if let Some(tx) = map.get(&key) {
+            return InFlightSlot::Follower(tx.subscribe());
+        }
+        let (tx, _) = broadcast::channel(1);
+        map.insert(key.clone(), tx.clone());
+        InFlightSlot::Leader(InFlightGuard {
+            domain: key,
+            in_flight: self.in_flight.clone(),
+            sender: Some(tx),
+        })
     }
 
     /// Returns a cached report with `cached = true` if present and not expired.
@@ -111,9 +188,7 @@ impl ScanCache {
     }
 
     fn next_seq(&self) -> u64 {
-        let mut seq = self.access_seq.lock().expect("seq mutex poisoned");
-        *seq += 1;
-        *seq
+        self.access_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 }
 
